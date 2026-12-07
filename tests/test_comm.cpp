@@ -725,6 +725,39 @@ void dump_reference() {
     print_f64_vec("NOISE_BW", nb_vals);
 }
 
+void test_apsk_pulse_base_helpers() {
+    const usize rings[2] = {4u, 12u};
+    const f64 radii[2] = {1.0, 2.5};
+    i32 map16[16]{};
+    for (usize i = 0u; i < 16u; ++i) map16[i] = keel::as<i32>(15u - i);
+    const i32 syms[4] = {0, 5, 10, 15};
+    c64 mod_out[4]{};
+    i32 dem_out[4]{};
+    CHECK(cm::apsk_mod(syms, rings, radii, {}, map16, mod_out).is_ok());
+    CHECK(cm::apsk_demod(mod_out, rings, radii, {}, map16, dem_out).is_ok());
+    for (usize i = 0u; i < 4u; ++i) CHECK(dem_out[i] == syms[i]);
+
+    const f64 rp_in[2] = {1.0, 3.0};
+    f64 rp_out[6]{};
+    f64 id_out[2]{};
+    CHECK(cm::rectpulse_2d(MatRef<f64>(ArrayRef<f64>(rp_in, 2), 2u, 1u), 3u,
+                           MutMatRef<f64>(MutArrayRef<f64>(rp_out, 6), 6u, 1u))
+              .is_ok());
+    CHECK(cm::intdump_2d(MatRef<f64>(ArrayRef<f64>(rp_out, 6), 6u, 1u), 3u,
+                         MutMatRef<f64>(MutArrayRef<f64>(id_out, 2), 2u, 1u))
+              .is_ok());
+    CHECK_NEAR(id_out[0], 1.0, 1e-12);
+    CHECK_NEAR(id_out[1], 3.0, 1e-12);
+
+    const f64 d_in[2] = {5.0, 6.0};
+    f64 b_mat[6]{};
+    f64 d_out[2]{};
+    CHECK(cm::int_to_bit(d_in, 3, true, MutMatRef<f64>(MutArrayRef<f64>(b_mat, 6), 3u, 2u)).is_ok());
+    CHECK(cm::bit_to_int(b_mat, 3, true, d_out).is_ok());
+    CHECK_NEAR(d_out[0], 5.0, 1e-12);
+    CHECK_NEAR(d_out[1], 6.0, 1e-12);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -742,6 +775,7 @@ int main(int argc, char** argv) {
     test_fsk_ofdm_apsk_analog();
     test_mil188_and_channel();
     test_hardening_regressions();
+    test_apsk_pulse_base_helpers();
 
     if (g_failures == 0) {
         keel::println("ALL stem::comm TESTS PASSED");

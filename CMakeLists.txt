@@ -50,7 +50,7 @@ if(NOT TARGET keel::fft)
     FetchContent_Declare(
         keel_fft
         GIT_REPOSITORY https://github.com/keelcpp/fft.git
-        GIT_TAG        7aca1a7fea7475ba3602c62f9b819794be8586c2
+        GIT_TAG        f4875864b6bf0589da025be3d5bf5ae9f1915f81
     )
     FetchContent_MakeAvailable(keel_fft)
 endif()
@@ -67,6 +67,9 @@ if(NOT TARGET stem::signal)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../poly/CMakeLists.txt" AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_STEM_POLY)
         set(FETCHCONTENT_SOURCE_DIR_STEM_POLY "${CMAKE_CURRENT_SOURCE_DIR}/../poly" CACHE PATH "Local stem_poly checkout")
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../interp/CMakeLists.txt" AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_STEM_INTERP)
+        set(FETCHCONTENT_SOURCE_DIR_STEM_INTERP "${CMAKE_CURRENT_SOURCE_DIR}/../interp" CACHE PATH "Local stem_interp checkout")
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../signal/CMakeLists.txt" AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_STEM_SIGNAL)
         set(FETCHCONTENT_SOURCE_DIR_STEM_SIGNAL "${CMAKE_CURRENT_SOURCE_DIR}/../signal" CACHE PATH "Local stem_signal checkout")
     endif()
@@ -76,7 +79,7 @@ if(NOT TARGET stem::signal)
     FetchContent_Declare(
         stem_signal
         GIT_REPOSITORY https://github.com/stemcpp/signal.git
-        GIT_TAG        145fb8b1eb85b9455d043199bd548bb744e112bc
+        GIT_TAG        52daa20b265d4c6ca63211f9b67f8e1085fc03b2
     )
     FetchContent_MakeAvailable(stem_signal)
 endif()

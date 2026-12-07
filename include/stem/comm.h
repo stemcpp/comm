@@ -134,6 +134,13 @@ struct ErrorStats {
                                MutArrayRef<c64> out) noexcept;
 [[nodiscard]] Error genqam_demod(ArrayRef<c64> samples, ArrayRef<c64> constellation,
                                  MutArrayRef<i32> out) noexcept;
+[[nodiscard]] Error apsk_mod(ArrayRef<i32> symbols, ArrayRef<usize> ring_sizes, ArrayRef<f64> radii,
+                             ArrayRef<f64> phase_offsets, ArrayRef<i32> symbol_mapping,
+                             MutArrayRef<c64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error apsk_demod(ArrayRef<c64> samples, ArrayRef<usize> ring_sizes,
+                               ArrayRef<f64> radii, ArrayRef<f64> phase_offsets,
+                               ArrayRef<i32> symbol_mapping, MutArrayRef<i32> out,
+                               Allocator* alloc = nullptr);
 
 // Analog & MSK modulation / demodulation (1-D channel kernels).
 [[nodiscard]] Error pm_mod(ArrayRef<f64> x, f64 fc, f64 fs, f64 phase_dev, f64 init_phase,
@@ -170,6 +177,24 @@ struct ErrorStats {
 // Mu-law and A-law compressor / expander (`out.size() >= in.size()`).
 [[nodiscard]] Error compand(ArrayRef<f64> in, f64 param, f64 peak_v, CompandMode mode,
                             MutArrayRef<f64> out) noexcept;
+
+// Rectangular pulse repetition (`out` is `(x.rows() * n) x x.cols()`, column-major)
+// and integrate-and-dump averaging (`out` is `(x.rows() / n) x x.cols()`, column-major).
+[[nodiscard]] Error rectpulse_2d(MatRef<f64> x, usize n, MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error intdump_2d(MatRef<f64> x, usize n, MutMatRef<f64> out) noexcept;
+
+// Bit / digit base conversions & padded row-major vector-to-matrix reshape.
+[[nodiscard]] Error bit_to_int(ArrayRef<f64> bits, i32 n_bits, bool msb_first,
+                               MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error int_to_bit(ArrayRef<f64> ints, i32 n_bits, bool msb_first,
+                               MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error bi2de_2d(MatRef<f64> digits, i32 base, bool msb_first,
+                             MutArrayRef<f64> out) noexcept;
+[[nodiscard]] usize de2bi_auto_width(ArrayRef<f64> vals, i32 base) noexcept;
+[[nodiscard]] Error de2bi_2d(ArrayRef<f64> vals, usize width, i32 base, bool msb_first,
+                             MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error vec2mat_rowmajor(ArrayRef<f64> v, usize cols, f64 pad_val,
+                                     MutMatRef<f64> out) noexcept;
 
 // ============================================================================
 // Multiplicative Scrambling & Error Metrics

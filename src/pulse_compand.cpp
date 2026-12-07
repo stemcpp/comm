@@ -156,4 +156,46 @@ Error compand(ArrayRef<f64> in, f64 param, f64 peak_v, CompandMode mode,
     return Error::ok();
 }
 
+Error rectpulse_2d(MatRef<f64> x, usize n, MutMatRef<f64> out) noexcept {
+    if (n == 0u) return ErrorCode::InvalidArgument;
+    const usize h = x.rows();
+    const usize w = x.cols();
+    const usize nh = h * n;
+    if (out.rows() != nh || out.cols() != w) return ErrorCode::InvalidArgument;
+    const f64* src = x.data();
+    f64* dst = out.data();
+    for (usize c = 0u; c < w; ++c) {
+        for (usize r = 0u; r < h; ++r) {
+            const f64 v = src[c * h + r];
+            const usize base = c * nh + r * n;
+            for (usize k = 0u; k < n; ++k) {
+                dst[base + k] = v;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error intdump_2d(MatRef<f64> x, usize n, MutMatRef<f64> out) noexcept {
+    const usize h = x.rows();
+    const usize w = x.cols();
+    if (n == 0u || (h % n) != 0u) return ErrorCode::InvalidArgument;
+    const usize ho = h / n;
+    if (out.rows() != ho || out.cols() != w) return ErrorCode::InvalidArgument;
+    const f64* src = x.data();
+    f64* dst = out.data();
+    const f64 inv_n = 1.0 / as<f64>(n);
+    for (usize c = 0u; c < w; ++c) {
+        for (usize r = 0u; r < ho; ++r) {
+            f64 s = 0.0;
+            const usize base = c * h + r * n;
+            for (usize k = 0u; k < n; ++k) {
+                s += src[base + k];
+            }
+            dst[c * ho + r] = s * inv_n;
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::comm

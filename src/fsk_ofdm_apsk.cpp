@@ -260,6 +260,57 @@ Error genqam_demod(ArrayRef<c64> samples, ArrayRef<c64> constellation,
     return Error::ok();
 }
 
+Error apsk_mod(ArrayRef<i32> symbols, ArrayRef<usize> ring_sizes, ArrayRef<f64> radii,
+               ArrayRef<f64> phase_offsets, ArrayRef<i32> symbol_mapping, MutArrayRef<c64> out,
+               Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const Array<c64> c,
+                    apsk_constellation(ring_sizes, radii, phase_offsets, scratch.allocator()));
+    const usize n_tot = c.size();
+    if (!symbol_mapping.empty()) {
+        if (symbol_mapping.size() != n_tot) return ErrorCode::InvalidArgument;
+        Array<c64> mapped_c(n_tot, c64(0.0, 0.0), scratch.allocator());
+        for (usize i = 0u; i < n_tot; ++i) {
+            const i32 m = symbol_mapping[i];
+            if (m < 0 || as<usize>(m) >= n_tot) return ErrorCode::InvalidArgument;
+            mapped_c[as<usize>(m)] = c[i];
+        }
+        return genqam_mod(symbols, mapped_c.as_ref(), out);
+    }
+    return genqam_mod(symbols, c.as_ref(), out);
+}
+
+Error apsk_demod(ArrayRef<c64> samples, ArrayRef<usize> ring_sizes, ArrayRef<f64> radii,
+                 ArrayRef<f64> phase_offsets, ArrayRef<i32> symbol_mapping, MutArrayRef<i32> out,
+                 Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const Array<c64> c,
+                    apsk_constellation(ring_sizes, radii, phase_offsets, scratch.allocator()));
+    const usize n_tot = c.size();
+    if (!symbol_mapping.empty()) {
+        if (symbol_mapping.size() != n_tot) return ErrorCode::InvalidArgument;
+        for (usize i = 0u; i < n_tot; ++i) {
+            if (symbol_mapping[i] < 0 || as<usize>(symbol_mapping[i]) >= n_tot) {
+                return ErrorCode::InvalidArgument;
+            }
+        }
+    }
+    const usize ny = samples.size();
+    if (out.size() < ny) return ErrorCode::InvalidArgument;
+    Array<i32> idx(ny, 0, scratch.allocator());
+    KEEL_TRY(genqam_demod(samples, c.as_ref(), idx.as_mut_ref()));
+    if (!symbol_mapping.empty()) {
+        for (usize i = 0u; i < ny; ++i) {
+            out[i] = symbol_mapping[as<usize>(idx[i])];
+        }
+    } else {
+        for (usize i = 0u; i < ny; ++i) {
+            out[i] = idx[i];
+        }
+    }
+    return Error::ok();
+}
+
 // ============================================================================
 // Analog & MSK Modulation / Demodulation
 // ============================================================================

@@ -122,4 +122,135 @@ Result<ErrorStats> sym_error_rate(ArrayRef<f64> a, ArrayRef<f64> b) noexcept {
     return ErrorStats{count, as<f64>(count) / as<f64>(n)};
 }
 
+Error bit_to_int(ArrayRef<f64> bits, i32 n_bits, bool msb_first, MutArrayRef<f64> out) noexcept {
+    if (n_bits <= 0 || n_bits > 64) return ErrorCode::InvalidArgument;
+    const usize un = as<usize>(n_bits);
+    if ((bits.size() % un) != 0u) return ErrorCode::InvalidArgument;
+    const usize m = bits.size() / un;
+    if (out.size() < m) return ErrorCode::InvalidArgument;
+    for (usize k = 0u; k < m; ++k) {
+        u64 v = 0u;
+        for (usize j = 0u; j < un; ++j) {
+            const usize bit_idx = k * un + (msb_first ? j : (un - 1u - j));
+            const u64 b = as<u64>(as<i64>(bits[bit_idx])) & 1u;
+            v = (v << 1u) | b;
+        }
+        out[k] = as<f64>(v);
+    }
+    return Error::ok();
+}
+
+Error int_to_bit(ArrayRef<f64> ints, i32 n_bits, bool msb_first, MutMatRef<f64> out) noexcept {
+    if (n_bits <= 0 || n_bits > 64) return ErrorCode::InvalidArgument;
+    const usize un = as<usize>(n_bits);
+    const usize m = ints.size();
+    if (out.rows() != un || out.cols() != m) return ErrorCode::InvalidArgument;
+    f64* dst = out.data();
+    for (usize k = 0u; k < m; ++k) {
+        const u64 v = as<u64>(as<i64>(ints[k]));
+        for (usize j = 0u; j < un; ++j) {
+            const u32 bit_pos = as<u32>(msb_first ? (un - 1u - j) : j);
+            dst[k * un + j] = as<f64>((v >> bit_pos) & 1u);
+        }
+    }
+    return Error::ok();
+}
+
+Error bi2de_2d(MatRef<f64> digits, i32 base, bool msb_first, MutArrayRef<f64> out) noexcept {
+    if (base < 2) return ErrorCode::InvalidArgument;
+    const usize rows = digits.rows();
+    const usize cols = digits.cols();
+    if (out.size() < rows) return ErrorCode::InvalidArgument;
+    const f64* src = digits.data();
+    const f64 base_f = as<f64>(base);
+    const u64 base_u = as<u64>(base);
+    for (usize r = 0u; r < rows; ++r) {
+        u64 v_u = 0u;
+        u64 pwr_u = 1u;
+        f64 v_f = 0.0;
+        f64 pwr_f = 1.0;
+        bool overflow_u64 = false;
+        for (usize c = 0u; c < cols; ++c) {
+            const usize idx = msb_first ? (cols - 1u - c) : c;
+            const i64 d_i = as<i64>(src[r + idx * rows]);
+            if (!overflow_u64 && d_i >= 0) {
+                const u64 d_u = as<u64>(d_i);
+                if (d_u == 0u || pwr_u <= (Limits<u64>::kMax - v_u) / d_u) {
+                    v_u += d_u * pwr_u;
+                    if (c + 1u < cols) {
+                        if (pwr_u <= Limits<u64>::kMax / base_u) {
+                            pwr_u *= base_u;
+                        } else {
+                            overflow_u64 = true;
+                            v_f = as<f64>(v_u);
+                            pwr_f = as<f64>(pwr_u) * base_f;
+                        }
+                    }
+                    continue;
+                }
+                overflow_u64 = true;
+                v_f = as<f64>(v_u);
+                pwr_f = as<f64>(pwr_u);
+            } else if (!overflow_u64) {
+                overflow_u64 = true;
+                v_f = as<f64>(v_u);
+                pwr_f = as<f64>(pwr_u);
+            }
+            v_f += as<f64>(d_i) * pwr_f;
+            pwr_f *= base_f;
+        }
+        out[r] = overflow_u64 ? v_f : as<f64>(v_u);
+    }
+    return Error::ok();
+}
+
+usize de2bi_auto_width(ArrayRef<f64> vals, i32 base) noexcept {
+    if (base < 2) return 1u;
+    const u64 ub = as<u64>(base);
+    u64 mx = 0u;
+    for (usize i = 0u; i < vals.size(); ++i) {
+        const u64 v = as<u64>(as<i64>(vals[i]));
+        if (v > mx) mx = v;
+    }
+    usize width = 0u;
+    while (mx > 0u) {
+        ++width;
+        mx /= ub;
+    }
+    return (width == 0u) ? 1u : width;
+}
+
+Error de2bi_2d(ArrayRef<f64> vals, usize width, i32 base, bool msb_first,
+               MutMatRef<f64> out) noexcept {
+    if (base < 2 || width == 0u) return ErrorCode::InvalidArgument;
+    const usize rows = vals.size();
+    if (out.rows() != rows || out.cols() != width) return ErrorCode::InvalidArgument;
+    f64* dst = out.data();
+    const u64 ub = as<u64>(base);
+    for (usize r = 0u; r < rows; ++r) {
+        u64 v = as<u64>(as<i64>(vals[r]));
+        for (usize j = 0u; j < width; ++j) {
+            const usize col = msb_first ? (width - 1u - j) : j;
+            dst[r + col * rows] = as<f64>(v % ub);
+            v /= ub;
+        }
+    }
+    return Error::ok();
+}
+
+Error vec2mat_rowmajor(ArrayRef<f64> v, usize cols, f64 pad_val, MutMatRef<f64> out) noexcept {
+    if (cols == 0u) return ErrorCode::InvalidArgument;
+    const usize len = v.size();
+    const usize rows = (len + cols - 1u) / cols;
+    if (out.rows() != rows || out.cols() != cols) return ErrorCode::InvalidArgument;
+    f64* dst = out.data();
+    for (usize r = 0u; r < rows; ++r) {
+        for (usize c = 0u; c < cols; ++c) {
+            const usize lin = r * cols + c;
+            dst[r + c * rows] = (lin < len) ? v[lin] : pad_val;
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::comm
