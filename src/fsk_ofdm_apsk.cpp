@@ -502,4 +502,172 @@ Result<f64> msk_demod_diff(ArrayRef<c64> samples, i32 nsamp, f64 init_phase,
     return ph;
 }
 
+Error coherent_demod_2d(MatRef<f64> y, f64 fc, f64 fs, f64 ini_phase, f64 dc_offset,
+                        MutMatRef<f64> out, Allocator* alloc) {
+    if (!keel::is_finite(fs) || !keel::is_finite(fc) || !keel::is_finite(ini_phase) ||
+        !keel::is_finite(dc_offset) || !(fs > 0.0) || !(fc > 0.0) || fs < 2.0 * fc ||
+        out.rows() != y.rows() || out.cols() != y.cols()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize rows = y.rows();
+    const usize cols = y.cols();
+    if (rows == 0u || cols == 0u) return Error::ok();
+
+    ArenaTemp scratch = get_scratch(alloc);
+    const f64 wn_val = fc * 2.0 / fs;
+    const ArrayRef<f64> wn(&wn_val, 1u);
+    KEEL_TRY_ASSIGN(const stem::signal::TfResult tf,
+                    stem::signal::butter(5, wn, stem::signal::FilterType::Lowpass, false,
+                                         scratch.allocator()));
+
+    const f64 two_pi_fc = kTau * fc;
+    const f64 inv_fs = 1.0 / fs;
+    const f64* y_ptr = y.data();
+    f64* o_ptr = out.data();
+    Array<f64> yc_col(rows, 0.0, scratch.allocator());
+    Array<f64> z_col(rows, 0.0, scratch.allocator());
+    for (usize c = 0u; c < cols; ++c) {
+        const f64* col_in = y_ptr + c * rows;
+        f64* col_out = o_ptr + c * rows;
+        for (usize r = 0u; r < rows; ++r) {
+            yc_col[r] = col_in[r] * keel::cos(two_pi_fc * (as<f64>(r) * inv_fs) + ini_phase);
+        }
+        KEEL_TRY(stem::signal::filtfilt(tf.b.as_ref(), tf.a.as_ref(), yc_col.as_ref(),
+                                        z_col.as_mut_ref(), scratch.allocator()));
+        for (usize r = 0u; r < rows; ++r) {
+            col_out[r] = 2.0 * z_col[r] - dc_offset;
+        }
+    }
+    return Error::ok();
+}
+
+Error msk_nondiff_encode_2d(MatRef<u8> in_bits, MutMatRef<u8> out_bits) noexcept {
+    const usize rows = in_bits.rows();
+    const usize cols = in_bits.cols();
+    if (out_bits.rows() != rows || out_bits.cols() != cols) return ErrorCode::InvalidArgument;
+    const u8* src = in_bits.data();
+    u8* dst = out_bits.data();
+    for (usize c = 0u; c < cols; ++c) {
+        i32 prev_a = 1;
+        for (usize r = 0u; r < rows; ++r) {
+            const u8 b = src[c * rows + r];
+            if (b > 1u) return ErrorCode::InvalidArgument;
+            const i32 ak = (b != 0u) ? 1 : -1;
+            const i32 dk = ((r % 2u) == 0u) ? (prev_a * ak) : (-prev_a * ak);
+            dst[c * rows + r] = (dk > 0) ? 1u : 0u;
+            prev_a = ak;
+        }
+    }
+    return Error::ok();
+}
+
+Error msk_nondiff_decode_2d(MatRef<u8> diff_bits, MutMatRef<u8> out_bits) noexcept {
+    const usize rows = diff_bits.rows();
+    const usize cols = diff_bits.cols();
+    if (out_bits.rows() != rows || out_bits.cols() != cols) return ErrorCode::InvalidArgument;
+    const u8* src = diff_bits.data();
+    u8* dst = out_bits.data();
+    for (usize c = 0u; c < cols; ++c) {
+        i32 prev_a = 1;
+        for (usize r = 0u; r < rows; ++r) {
+            const i32 dk = (src[c * rows + r] != 0u) ? 1 : -1;
+            const i32 ak = ((r % 2u) == 0u) ? (prev_a * dk) : (-prev_a * dk);
+            dst[c * rows + r] = (ak > 0) ? 1u : 0u;
+            prev_a = ak;
+        }
+    }
+    return Error::ok();
+}
+
+Error msk_mod_2d(MatRef<u8> bits, i32 nsamp, f64 init_phase, MutMatRef<c64> out, Allocator* alloc) {
+    if (nsamp <= 0) return ErrorCode::InvalidArgument;
+    const usize rows = bits.rows();
+    const usize cols = bits.cols();
+    const usize out_rows = rows * as<usize>(nsamp);
+    if (out.rows() != out_rows || out.cols() != cols) return ErrorCode::InvalidArgument;
+    if (out_rows == 0u || cols == 0u) return Error::ok();
+    const u8* src = bits.data();
+    c64* dst = out.data();
+    for (usize c = 0u; c < cols; ++c) {
+        KEEL_TRY(msk_mod_diff(ByteRef(src + c * rows, rows), nsamp, init_phase,
+                              MutArrayRef<c64>(dst + c * out_rows, out_rows), alloc));
+    }
+    return Error::ok();
+}
+
+Result<f64> msk_demod_2d(MatRef<c64> samples, i32 nsamp, f64 init_phase,
+                         MutMatRef<u8> out_bits) noexcept {
+    if (nsamp < 2 || samples.rows() == 0u || (samples.rows() % as<usize>(nsamp)) != 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize rows = samples.rows();
+    const usize cols = samples.cols();
+    const usize out_rows = rows / as<usize>(nsamp);
+    if (out_bits.rows() != out_rows || out_bits.cols() != cols) return ErrorCode::InvalidArgument;
+    const c64* src = samples.data();
+    u8* dst = out_bits.data();
+    f64 last_phase = init_phase;
+    for (usize c = 0u; c < cols; ++c) {
+        KEEL_TRY_ASSIGN(const f64 ph,
+                        msk_demod_diff(ArrayRef<c64>(src + c * rows, rows), nsamp, init_phase,
+                                       MutByteRef(dst + c * out_rows, out_rows)));
+        last_phase = ph;
+    }
+    return last_phase;
+}
+
+Result<usize> apsk_validate_ring_sizes(ArrayRef<f64> raw_m, MutArrayRef<usize> out) noexcept {
+    if (out.size() < raw_m.size()) return ErrorCode::InvalidArgument;
+    usize n_tot = 0u;
+    for (usize i = 0u; i < raw_m.size(); ++i) {
+        const f64 m = raw_m[i];
+        if (!keel::is_finite(m) || !keel::is_integer(m) || m < 1.0 || m > 1048576.0) {
+            return ErrorCode::InvalidArgument;
+        }
+        const usize mu = as<usize>(m);
+        out[i] = mu;
+        if (mu > Limits<usize>::kMax - n_tot) return ErrorCode::Overflow;
+        n_tot += mu;
+    }
+    return n_tot;
+}
+
+bool all_finite(ArrayRef<f64> v) noexcept {
+    for (usize i = 0u; i < v.size(); ++i) {
+        if (!keel::is_finite(v[i])) return false;
+    }
+    return true;
+}
+
+Error apsk_gray_mapping(ArrayRef<usize> ring_sizes, MutArrayRef<i32> out) noexcept {
+    const usize r_cnt = ring_sizes.size();
+    usize n_tot = 0u;
+    bool same_ring_size = (r_cnt > 0u);
+    for (usize r = 0u; r < r_cnt; ++r) {
+        n_tot += ring_sizes[r];
+        if (ring_sizes[r] != ring_sizes[0]) same_ring_size = false;
+    }
+    if (out.size() < n_tot) return ErrorCode::InvalidArgument;
+    const bool pow2_rings = (r_cnt >= 2u) && ((r_cnt & (r_cnt - 1u)) == 0u) && same_ring_size &&
+                            ((ring_sizes[0] & (ring_sizes[0] - 1u)) == 0u);
+    usize cum = 0u;
+    for (usize r = 0u; r < r_cnt; ++r) {
+        const usize mr = ring_sizes[r];
+        const usize ring_gray = pow2_rings ? (r ^ (r >> 1u)) : r;
+        const usize ring_base = pow2_rings ? (ring_gray * mr) : cum;
+        usize p2 = 1u;
+        while (p2 < mr) p2 <<= 1u;
+        usize written = 0u;
+        for (usize k = 0u; k < p2 && written < mr; ++k) {
+            const usize g = k ^ (k >> 1u);
+            if (g < mr) {
+                out[cum + written] = as<i32>(ring_base + g);
+                ++written;
+            }
+        }
+        cum += mr;
+    }
+    return Error::ok();
+}
+
 } // namespace stem::comm

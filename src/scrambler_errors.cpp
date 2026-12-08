@@ -253,4 +253,71 @@ Error vec2mat_rowmajor(ArrayRef<f64> v, usize cols, f64 pad_val, MutMatRef<f64> 
     return Error::ok();
 }
 
+Result<ErrorStats> bit_error_rate_f64(ArrayRef<f64> a, ArrayRef<f64> b,
+                                      i32 bits_per_symbol) noexcept {
+    if (a.size() != b.size() || bits_per_symbol > 64) return ErrorCode::InvalidArgument;
+    const usize n = a.size();
+    for (usize i = 0u; i < n; ++i) {
+        if (a[i] < 0.0 || b[i] < 0.0 || !keel::is_finite(a[i]) || !keel::is_finite(b[i])) {
+            return ErrorCode::OutOfRange;
+        }
+    }
+    if (n == 0u) return ErrorStats{0u, 0.0};
+    i32 k_bits = bits_per_symbol;
+    if (k_bits < 1) {
+        u64 mx = 0u;
+        for (usize i = 0u; i < n; ++i) {
+            const u64 av = as<u64>(a[i]);
+            const u64 bv = as<u64>(b[i]);
+            mx = keel::max(mx, keel::max(av, bv));
+        }
+        k_bits = 1;
+        while (k_bits < 64 && (u64{1} << as<u32>(k_bits)) <= mx) ++k_bits;
+    }
+    u64 total = 0u;
+    for (usize i = 0u; i < n; ++i) {
+        total += popcount64(as<u64>(a[i]) ^ as<u64>(b[i]));
+    }
+    const f64 total_bits = as<f64>(n) * as<f64>(k_bits);
+    return ErrorStats{total, (total_bits > 0.0) ? (as<f64>(total) / total_bits) : 0.0};
+}
+
+Error sym_error_rate_cols(MatRef<f64> a, MatRef<f64> b, MutArrayRef<f64> counts,
+                          MutArrayRef<f64> ratios) noexcept {
+    const usize r = a.rows();
+    const usize c = a.cols();
+    if (b.rows() != r || b.cols() != c || counts.size() < c || ratios.size() < c) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64* ap = a.data();
+    const f64* bp = b.data();
+    for (usize j = 0u; j < c; ++j) {
+        const Result<ErrorStats> res = sym_error_rate({ap + j * r, r}, {bp + j * r, r});
+        if (!res.is_ok()) return res.error();
+        counts[j] = as<f64>(res->count);
+        ratios[j] = res->ratio;
+    }
+    return Error::ok();
+}
+
+Error sym_error_rate_rows(MatRef<f64> a, MatRef<f64> b, MutArrayRef<f64> counts,
+                          MutArrayRef<f64> ratios) noexcept {
+    const usize r = a.rows();
+    const usize c = a.cols();
+    if (b.rows() != r || b.cols() != c || counts.size() < r || ratios.size() < r) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64* ap = a.data();
+    const f64* bp = b.data();
+    for (usize i = 0u; i < r; ++i) {
+        u64 cnt = 0u;
+        for (usize j = 0u; j < c; ++j) {
+            if (ap[j * r + i] != bp[j * r + i]) ++cnt;
+        }
+        counts[i] = as<f64>(cnt);
+        ratios[i] = (c > 0u) ? (as<f64>(cnt) / as<f64>(c)) : 0.0;
+    }
+    return Error::ok();
+}
+
 } // namespace stem::comm

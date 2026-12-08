@@ -263,4 +263,119 @@ Result<f64> noise_bw(ArrayRef<f64> b, ArrayRef<f64> a, i32 n_samp, f64 fs) noexc
     return (ref_h2 > 0.0) ? (fs * sum_h2 / ref_h2 / nd) : 0.0;
 }
 
+f64 avg_power_real(ArrayRef<f64> x) noexcept {
+    if (x.empty()) return 0.0;
+    f64 s = 0.0;
+    for (usize i = 0u; i < x.size(); ++i) s += x[i] * x[i];
+    return s / as<f64>(x.size());
+}
+
+f64 avg_power_complex(ArrayRef<c64> x) noexcept {
+    if (x.empty()) return 0.0;
+    f64 s = 0.0;
+    for (usize i = 0u; i < x.size(); ++i) s += keel::norm(x[i]);
+    return s / as<f64>(x.size());
+}
+
+Error apply_bsc(ArrayRef<f64> x, ArrayRef<f64> uniforms, f64 p, MutArrayRef<f64> out) noexcept {
+    if (p < 0.0 || p > 1.0 || uniforms.size() < x.size() || out.size() < x.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0u; i < x.size(); ++i) {
+        const i32 b = as<i32>(x[i]) & 1;
+        out[i] = as<f64>((uniforms[i] < p) ? (b ^ 1) : b);
+    }
+    return Error::ok();
+}
+
+Error apply_rician_fade(ArrayRef<c64> x, ArrayRef<c64> cn01, f64 k_factor,
+                        MutArrayRef<c64> out) noexcept {
+    if (k_factor < 0.0 || cn01.size() < x.size() || out.size() < x.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 los_amp = (k_factor == 0.0) ? 0.0 : keel::sqrt(k_factor / (k_factor + 1.0));
+    const f64 sct_amp = (k_factor == 0.0) ? 1.0 : keel::sqrt(1.0 / (k_factor + 1.0));
+    for (usize i = 0u; i < x.size(); ++i) {
+        const c64 h = c64(los_amp, 0.0) + sct_amp * cn01[i];
+        out[i] = h * x[i];
+    }
+    return Error::ok();
+}
+
+Error qfunc_array(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
+    if (out.size() < x.size()) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < x.size(); ++i) out[i] = qfunc(x[i]);
+    return Error::ok();
+}
+
+Error ber_awgn_array(ArrayRef<f64> ebno_db, AwgnMod mod, i32 order,
+                     MutArrayRef<f64> out) noexcept {
+    if (out.size() < ebno_db.size()) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < ebno_db.size(); ++i) {
+        const Result<f64> r = ber_awgn(ebno_db[i], mod, order);
+        out[i] = r.is_ok() ? *r : Limits<f64>::quiet_nan();
+    }
+    return Error::ok();
+}
+
+Error convert_snr_array(ArrayRef<f64> snr_in, SnrMode in_mode, SnrMode out_mode,
+                        i32 bits_per_symbol, MutArrayRef<f64> out) noexcept {
+    if (out.size() < snr_in.size()) return ErrorCode::InvalidArgument;
+    if (in_mode == out_mode) {
+        for (usize i = 0u; i < snr_in.size(); ++i) out[i] = snr_in[i];
+        return Error::ok();
+    }
+    const f64 offset_in = (in_mode == SnrMode::EbNo) ? (10.0 * keel::log10(as<f64>(bits_per_symbol))) : 0.0;
+    const f64 offset_out = (out_mode == SnrMode::EbNo) ? (10.0 * keel::log10(as<f64>(bits_per_symbol))) : 0.0;
+    const f64 shift = offset_in - offset_out;
+    for (usize i = 0u; i < snr_in.size(); ++i) out[i] = snr_in[i] + shift;
+    return Error::ok();
+}
+
+Error iq_imbalance(ArrayRef<c64> x, f64 amp_db, f64 ph_deg, MutArrayRef<c64> out) noexcept {
+    if (out.size() < x.size()) return ErrorCode::InvalidArgument;
+    const f64 g = keel::pow(10.0, amp_db / 40.0);
+    const f64 inv_g = 1.0 / g;
+    const f64 half_phi = (ph_deg * kPi / 180.0) * 0.5;
+    const f64 cp = keel::cos(half_phi);
+    const f64 sp = keel::sin(half_phi);
+    for (usize i = 0u; i < x.size(); ++i) {
+        const f64 re = x[i].real();
+        const f64 im = x[i].imag();
+        out[i] = c64(g * re * cp - inv_g * im * sp, -g * re * sp + inv_g * im * cp);
+    }
+    return Error::ok();
+}
+
+Error eyediagram_traces(ArrayRef<c64> x, usize n, f64 period, usize offset, MutArrayRef<f64> t_out,
+                        MutMatRef<f64> y_out) noexcept {
+    if (n == 0u || x.size() <= offset) return ErrorCode::InvalidArgument;
+    const usize n_traces = (x.size() - offset) / n;
+    if (t_out.size() < n || y_out.rows() != n || y_out.cols() != n_traces) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 dt = period / as<f64>(n);
+    for (usize k = 0u; k < n; ++k) t_out[k] = -0.5 * period + as<f64>(k) * dt;
+    f64* yd = y_out.data();
+    for (usize tr = 0u; tr < n_traces; ++tr) {
+        for (usize k = 0u; k < n; ++k) {
+            yd[k + tr * n] = x[offset + tr * n + k].real();
+        }
+    }
+    return Error::ok();
+}
+
+Error scatterplot_decimate(ArrayRef<c64> x, usize n, usize offset, MutArrayRef<f64> re_out,
+                           MutArrayRef<f64> im_out) noexcept {
+    if (n == 0u) return ErrorCode::InvalidArgument;
+    const usize count = (x.size() > offset) ? ((x.size() - offset + n - 1u) / n) : 0u;
+    if (re_out.size() < count || im_out.size() < count) return ErrorCode::InvalidArgument;
+    for (usize k = 0u; k < count; ++k) {
+        const usize src = offset + k * n;
+        re_out[k] = x[src].real();
+        im_out[k] = x[src].imag();
+    }
+    return Error::ok();
+}
+
 } // namespace stem::comm

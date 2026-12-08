@@ -273,4 +273,96 @@ Result<f64> modnorm(ArrayRef<c64> ref_constellation, NormMode mode, f64 target_p
     return (pk > 0.0) ? (keel::sqrt(target_power / pk) * inv_scale) : 1.0;
 }
 
+Error check_and_convert_symbols(ArrayRef<f64> x, i32 max_exclusive, MutArrayRef<i32> out) noexcept {
+    if (max_exclusive <= 0 || out.size() < x.size()) return ErrorCode::InvalidArgument;
+    const f64 hi = as<f64>(max_exclusive);
+    for (usize i = 0u; i < x.size(); ++i) {
+        const f64 xi = x[i];
+        if (!keel::is_finite(xi) || xi < 0.0 || xi >= hi) {
+            return ErrorCode::OutOfRange;
+        }
+        out[i] = as<i32>(xi);
+    }
+    return Error::ok();
+}
+
+Error genqam_mod_real(ArrayRef<i32> symbols, ArrayRef<f64> constellation,
+                      MutArrayRef<f64> out) noexcept {
+    if (constellation.empty() || out.size() < symbols.size()) return ErrorCode::InvalidArgument;
+    const i32 m = as<i32>(constellation.size());
+    for (usize i = 0u; i < symbols.size(); ++i) {
+        if (symbols[i] < 0 || symbols[i] >= m) return ErrorCode::OutOfRange;
+        out[i] = constellation[as<usize>(symbols[i])];
+    }
+    return Error::ok();
+}
+
+Error scale_unit_power_real(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept {
+    const usize m = in.size();
+    if (out.size() < m) return ErrorCode::InvalidArgument;
+    if (m == 0u) return Error::ok();
+    f64 sum_p = 0.0;
+    for (usize k = 0u; k < m; ++k) sum_p += in[k] * in[k];
+    const f64 avg_p = sum_p / as<f64>(m);
+    const f64 scale = (avg_p > 0.0) ? (1.0 / keel::sqrt(avg_p)) : 1.0;
+    for (usize k = 0u; k < m; ++k) out[k] = in[k] * scale;
+    return Error::ok();
+}
+
+Error scale_unit_power_complex(ArrayRef<c64> in, MutArrayRef<c64> out) noexcept {
+    const usize m = in.size();
+    if (out.size() < m) return ErrorCode::InvalidArgument;
+    if (m == 0u) return Error::ok();
+    f64 sum_p = 0.0;
+    for (usize k = 0u; k < m; ++k) sum_p += keel::norm(in[k]);
+    const f64 avg_p = sum_p / as<f64>(m);
+    const f64 scale = (avg_p > 0.0) ? (1.0 / keel::sqrt(avg_p)) : 1.0;
+    for (usize k = 0u; k < m; ++k) out[k] = in[k] * scale;
+    return Error::ok();
+}
+
+Error pack_bits_to_symbols_2d(MatRef<f64> bits, usize bps, MutMatRef<f64> syms) noexcept {
+    if (bps == 0u || (bits.rows() % bps) != 0u) return ErrorCode::InvalidArgument;
+    const usize h = bits.rows();
+    const usize w = bits.cols();
+    const usize n_syms = h / bps;
+    if (syms.rows() != n_syms || syms.cols() != w) return ErrorCode::InvalidArgument;
+    const f64* src = bits.data();
+    f64* dst = syms.data();
+    for (usize c = 0u; c < w; ++c) {
+        for (usize s = 0u; s < n_syms; ++s) {
+            usize val = 0u;
+            for (usize b = 0u; b < bps; ++b) {
+                const f64 bit = src[c * h + s * bps + b];
+                if (bit != 0.0 && bit != 1.0) return ErrorCode::InvalidArgument;
+                val = (val << 1u) | (bit != 0.0 ? 1u : 0u);
+            }
+            dst[c * n_syms + s] = as<f64>(val);
+        }
+    }
+    return Error::ok();
+}
+
+Error unpack_symbols_to_bits_2d(MatRef<f64> syms, usize bps, MutMatRef<f64> bits) noexcept {
+    if (bps == 0u || bits.rows() != syms.rows() * bps || bits.cols() != syms.cols()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n_syms = syms.rows();
+    const usize w = syms.cols();
+    const usize h = n_syms * bps;
+    const f64* src = syms.data();
+    f64* dst = bits.data();
+    for (usize c = 0u; c < w; ++c) {
+        for (usize s = 0u; s < n_syms; ++s) {
+            const f64 sv = src[c * n_syms + s];
+            const usize val = (keel::is_finite(sv) && sv >= 0.0) ? as<usize>(sv) : 0u;
+            for (usize b = 0u; b < bps; ++b) {
+                const usize bit = (val >> (bps - 1u - b)) & 1u;
+                dst[c * h + s * bps + b] = as<f64>(bit);
+            }
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::comm

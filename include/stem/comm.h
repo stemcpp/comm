@@ -19,11 +19,13 @@ using keel::c64;
 using keel::Error;
 using keel::f64;
 using keel::i32;
+using keel::i64;
 using keel::MatRef;
 using keel::MutArrayRef;
 using keel::MutByteRef;
 using keel::MutMatRef;
 using keel::Result;
+using keel::StringRef;
 using keel::u32;
 using keel::u64;
 using keel::u8;
@@ -450,5 +452,154 @@ enum class AwgnMod : u8 {
 // Equivalent noise bandwidth of discrete filter H(z) = B(z) / A(z) sampled over `n_samp` points.
 [[nodiscard]] Result<f64> noise_bw(ArrayRef<f64> b, ArrayRef<f64> a, i32 n_samp = 1024,
                                    f64 fs = 1.0) noexcept;
+
+// ============================================================================
+// Stage 4A Domain Kernels (Analog/MSK, Modulation, Channel, Coding, System Objects)
+// ============================================================================
+
+enum class SnrMode : u8 {
+    EbNo = 0,
+    EsNo = 1,
+    Snr = 2,
+};
+
+// Coherent AM/SSB envelope detection per column using 5th-order Butterworth LPF + filtfilt.
+[[nodiscard]] Error coherent_demod_2d(MatRef<f64> y, f64 fc, f64 fs, f64 ini_phase, f64 dc_offset,
+                                    MutMatRef<f64> out, Allocator* alloc = nullptr);
+
+// Non-differential MSK bit pre-coding / post-decoding and 2-D MSK modulation / demodulation.
+[[nodiscard]] Error msk_nondiff_encode_2d(MatRef<u8> in_bits, MutMatRef<u8> out_bits) noexcept;
+[[nodiscard]] Error msk_nondiff_decode_2d(MatRef<u8> diff_bits, MutMatRef<u8> out_bits) noexcept;
+[[nodiscard]] Error msk_mod_2d(MatRef<u8> bits, i32 nsamp, f64 init_phase, MutMatRef<c64> out,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Result<f64> msk_demod_2d(MatRef<c64> samples, i32 nsamp, f64 init_phase,
+                                       MutMatRef<u8> out_bits) noexcept;
+
+// Symbol validation/conversion, real genqam, unit-power scaling, bit/symbol packing, APSK helpers.
+[[nodiscard]] Error check_and_convert_symbols(ArrayRef<f64> x, i32 max_exclusive,
+                                              MutArrayRef<i32> out) noexcept;
+[[nodiscard]] Error genqam_mod_real(ArrayRef<i32> symbols, ArrayRef<f64> constellation,
+                                    MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error scale_unit_power_real(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error scale_unit_power_complex(ArrayRef<c64> in, MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error pack_bits_to_symbols_2d(MatRef<f64> bits, usize bps,
+                                            MutMatRef<f64> syms) noexcept;
+[[nodiscard]] Error unpack_symbols_to_bits_2d(MatRef<f64> syms, usize bps,
+                                              MutMatRef<f64> bits) noexcept;
+[[nodiscard]] Result<usize> apsk_validate_ring_sizes(ArrayRef<f64> raw_m,
+                                                     MutArrayRef<usize> out) noexcept;
+[[nodiscard]] bool all_finite(ArrayRef<f64> v) noexcept;
+[[nodiscard]] Error apsk_gray_mapping(ArrayRef<usize> ring_sizes, MutArrayRef<i32> out) noexcept;
+
+// Channel power, BSC, Rician/Rayleigh fading, array metrics, SNR conversion, IQ/eye/scatter.
+[[nodiscard]] f64 avg_power_real(ArrayRef<f64> x) noexcept;
+[[nodiscard]] f64 avg_power_complex(ArrayRef<c64> x) noexcept;
+[[nodiscard]] Error apply_bsc(ArrayRef<f64> x, ArrayRef<f64> uniforms, f64 p,
+                              MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error apply_rician_fade(ArrayRef<c64> x, ArrayRef<c64> cn01, f64 k_factor,
+                                      MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error qfunc_array(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error ber_awgn_array(ArrayRef<f64> ebno_db, AwgnMod mod, i32 order,
+                                   MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error convert_snr_array(ArrayRef<f64> snr_in, SnrMode in_mode, SnrMode out_mode,
+                                      i32 bits_per_symbol, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Result<ErrorStats> bit_error_rate_f64(ArrayRef<f64> a, ArrayRef<f64> b,
+                                                    i32 bits_per_symbol = 0) noexcept;
+[[nodiscard]] Error sym_error_rate_cols(MatRef<f64> a, MatRef<f64> b, MutArrayRef<f64> counts,
+                                        MutArrayRef<f64> ratios) noexcept;
+[[nodiscard]] Error sym_error_rate_rows(MatRef<f64> a, MatRef<f64> b, MutArrayRef<f64> counts,
+                                        MutArrayRef<f64> ratios) noexcept;
+[[nodiscard]] Error iq_imbalance(ArrayRef<c64> x, f64 amp_db, f64 ph_deg,
+                                 MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error eyediagram_traces(ArrayRef<c64> x, usize n, f64 period, usize offset,
+                                      MutArrayRef<f64> t_out, MutMatRef<f64> y_out) noexcept;
+[[nodiscard]] Error scatterplot_decimate(ArrayRef<c64> x, usize n, usize offset,
+                                         MutArrayRef<f64> re_out,
+                                         MutArrayRef<f64> im_out) noexcept;
+
+// Block & convolutional coding Value-marshaling kernels.
+[[nodiscard]] Result<u64> pack_prim_poly_mask(ArrayRef<f64> bits, i32 m) noexcept;
+[[nodiscard]] Result<i32> parse_cyclgen_poly(ArrayRef<f64> raw, MutArrayRef<u8> out_bits) noexcept;
+[[nodiscard]] bool validate_binary_01(ArrayRef<f64> v) noexcept;
+[[nodiscard]] Error pack_block_words_decimal(ArrayRef<f64> vals, usize bits_per_word,
+                                             MutMatRef<u8> out_words) noexcept;
+[[nodiscard]] Error unpack_block_words_decimal(MatRef<u8> words,
+                                               MutArrayRef<f64> out_vals) noexcept;
+[[nodiscard]] Error pack_block_words_binary_vec(ArrayRef<f64> bits, usize word_len,
+                                                MutMatRef<u8> out_words) noexcept;
+[[nodiscard]] Error unpack_block_words_binary_vec(MatRef<u8> words,
+                                                  MutArrayRef<f64> out_bits) noexcept;
+[[nodiscard]] Error pack_block_words_transpose(MatRef<u8> words, MutMatRef<f64> out_mat) noexcept;
+[[nodiscard]] bool validate_trellis_tables(ArrayRef<f64> next_states, ArrayRef<f64> outputs,
+                                           usize num_states, usize num_output_symbols) noexcept;
+[[nodiscard]] Error read_trellis_tables(ArrayRef<f64> next_states, ArrayRef<f64> outputs,
+                                        MutArrayRef<u32> out_ns,
+                                        MutArrayRef<u32> out_out) noexcept;
+
+// Source coding & random-source kernels.
+[[nodiscard]] usize arith_min_word_len(ArrayRef<u64> counts) noexcept;
+[[nodiscard]] Error huffman_validate_probs(ArrayRef<f64> probs) noexcept;
+[[nodiscard]] Error huffman_map_symbols(ArrayRef<f64> sig, ArrayRef<f64> dict_syms,
+                                        MutArrayRef<usize> out_idx) noexcept;
+[[nodiscard]] Error huffman_unmap_symbols(ArrayRef<usize> sym_idx, ArrayRef<f64> dict_syms,
+                                          MutArrayRef<f64> out_sig) noexcept;
+[[nodiscard]] Error dpcm_validate_indices(ArrayRef<f64> indx, usize codebook_size,
+                                          MutArrayRef<usize> out_idx) noexcept;
+[[nodiscard]] bool has_positive_range(ArrayRef<f64> v) noexcept;
+[[nodiscard]] Error parse_randsrc_alphabet(MatRef<c64> raw, bool raw_complex,
+                                           Array<c64>& out_alpha, Array<f64>& out_cdf,
+                                           bool& out_complex);
+[[nodiscard]] Error sample_cdf_real(ArrayRef<c64> alpha, ArrayRef<f64> cdf,
+                                    ArrayRef<f64> uniforms, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error sample_cdf_complex(ArrayRef<c64> alpha, ArrayRef<f64> cdf,
+                                       ArrayRef<f64> uniforms, MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error parse_randerr_spec(MatRef<f64> raw, usize n, Array<i32>& out_counts,
+                                       Array<f64>& out_cdf);
+[[nodiscard]] Error fill_randerr_from_uniforms(ArrayRef<i32> counts, ArrayRef<f64> cdf,
+                                               ArrayRef<f64> uniforms,
+                                               MutMatRef<f64> out_col_major,
+                                               Allocator* alloc = nullptr);
+
+// System Object kernels (Barker, DBPSK, QPSK, RaisedCosine, CRC, SymbolSynchronizer).
+[[nodiscard]] ArrayRef<i32> barker_seq(i32 len) noexcept;
+[[nodiscard]] Error barker_step(i32 len, usize& cursor, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error dbpsk_mod_step(MatRef<f64> x, f64 phase_rot, f64& prev_phase,
+                                   MutMatRef<c64> out) noexcept;
+[[nodiscard]] Error dbpsk_demod_step(MatRef<c64> x, f64 phase_rot, c64& prev_sym,
+                                     MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error qpsk_mod_step(MatRef<f64> x, f64 phase_offset, bool bit_input, bool gray,
+                                  MutMatRef<c64> out) noexcept;
+[[nodiscard]] Error qpsk_demod_step(MatRef<c64> x, f64 phase_offset, bool bit_output, bool gray,
+                                    MutMatRef<f64> out) noexcept;
+[[nodiscard]] Result<Array<f64>> rcos_filter_taps(f64 rolloff, i32 span, i32 sps, bool sqrt_shape,
+                                                  f64 gain, Allocator* alloc = nullptr);
+[[nodiscard]] Error rcos_tx_step(MatRef<c64> x, ArrayRef<f64> taps, usize sps,
+                                 MutMatRef<c64> delay_state, MutMatRef<c64> out) noexcept;
+[[nodiscard]] Error rcos_rx_step(MatRef<c64> x, ArrayRef<f64> taps, usize decimation,
+                                 usize decimation_offset, MutMatRef<c64> delay_state,
+                                 MutMatRef<c64> out) noexcept;
+[[nodiscard]] Result<Array<u8>> crc_parse_poly_text(StringRef text, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<u8>> crc_parse_poly_numeric(ArrayRef<f64> vals,
+                                                       Allocator* alloc = nullptr);
+[[nodiscard]] Error crc_generate(ByteRef msg_bits, ByteRef poly, MutByteRef out_bits,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error crc_detect(ByteRef in_bits, ByteRef poly, MutByteRef out_msg,
+                               bool& err_flag, Allocator* alloc = nullptr);
+
+struct SymbolSyncState {
+    c64 interp_buf[3] = {c64(0.0, 0.0), c64(0.0, 0.0), c64(0.0, 0.0)};
+    c64 ted_buf[4] = {c64(0.0, 0.0), c64(0.0, 0.0), c64(0.0, 0.0), c64(0.0, 0.0)};
+    f64 loop_filt_state = 0.0;
+    f64 loop_prev_in = 0.0;
+    f64 nco_counter = 0.0;
+    f64 mu = 0.0;
+    bool prev_strobe = false;
+    i32 strobe_history = 0;
+};
+
+void symbol_sync_reset(SymbolSyncState& st) noexcept;
+[[nodiscard]] Error symbol_sync_step(ArrayRef<c64> x, i32 sps, f64 damping, f64 norm_loop_bw,
+                                     f64 detector_gain, bool is_gardner, SymbolSyncState& st,
+                                     Array<c64>& out_syms, Array<f64>* out_terr = nullptr);
 
 } // namespace stem::comm

@@ -758,6 +758,88 @@ void test_apsk_pulse_base_helpers() {
     CHECK_NEAR(d_out[1], 6.0, 1e-12);
 }
 
+void test_stage4a_kernels() {
+    // coherent_demod_2d round-trip on AM carrier
+    f64 msg[32]{};
+    f64 mod_am[32]{};
+    f64 rec_am[32]{};
+    for (usize i = 0u; i < 32u; ++i) msg[i] = keel::sin(0.2 * as<f64>(i));
+    CHECK(cm::am_mod(msg, 250.0, 1000.0, 0.0, 1.0, mod_am).is_ok());
+    CHECK(cm::coherent_demod_2d(MatRef<f64>(ArrayRef<f64>(mod_am, 32), 32u, 1u), 250.0, 1000.0,
+                                0.0, 1.0, MutMatRef<f64>(MutArrayRef<f64>(rec_am, 32), 32u, 1u))
+              .is_ok());
+    for (usize i = 8u; i < 24u; ++i) CHECK_NEAR(rec_am[i], msg[i], 0.25);
+
+    // non-diff MSK 2-D encode/decode + mod_2d/demod_2d
+    const u8 in_bits[4] = {1u, 0u, 1u, 1u};
+    u8 enc_bits[4]{}, dec_bits[4]{}, rx_bits[4]{};
+    c64 msk_sig[16]{};
+    CHECK(cm::msk_nondiff_encode_2d(MatRef<u8>(ArrayRef<u8>(in_bits, 4), 4u, 1u),
+                                    MutMatRef<u8>(MutArrayRef<u8>(enc_bits, 4), 4u, 1u))
+              .is_ok());
+    CHECK(cm::msk_mod_2d(MatRef<u8>(ArrayRef<u8>(enc_bits, 4), 4u, 1u), 4, 0.0,
+                         MutMatRef<c64>(MutArrayRef<c64>(msk_sig, 16), 16u, 1u))
+              .is_ok());
+    CHECK(cm::msk_demod_2d(MatRef<c64>(ArrayRef<c64>(msk_sig, 16), 16u, 1u), 4, 0.0,
+                           MutMatRef<u8>(MutArrayRef<u8>(dec_bits, 4), 4u, 1u))
+              .is_ok());
+    CHECK(cm::msk_nondiff_decode_2d(MatRef<u8>(ArrayRef<u8>(dec_bits, 4), 4u, 1u),
+                                    MutMatRef<u8>(MutArrayRef<u8>(rx_bits, 4), 4u, 1u))
+              .is_ok());
+    for (usize i = 0u; i < 4u; ++i) CHECK(rx_bits[i] == in_bits[i]);
+
+    // System objects: Barker, DBPSK, QPSK, CRC, SymbolSync
+    usize cur = 0u;
+    f64 bk[7]{};
+    CHECK(cm::barker_step(7, cur, bk).is_ok());
+    CHECK_NEAR(bk[0], -1.0, 1e-12);
+    CHECK_NEAR(bk[3], 1.0, 1e-12);
+
+    const f64 db_in[4] = {0.0, 1.0, 0.0, 1.0};
+    c64 db_mod[4]{};
+    f64 db_rx[4]{};
+    f64 ph_st = 0.0;
+    c64 sym_st(1.0, 0.0);
+    CHECK(cm::dbpsk_mod_step(MatRef<f64>(ArrayRef<f64>(db_in, 4), 4u, 1u), 0.0, ph_st,
+                             MutMatRef<c64>(MutArrayRef<c64>(db_mod, 4), 4u, 1u))
+              .is_ok());
+    CHECK(cm::dbpsk_demod_step(MatRef<c64>(ArrayRef<c64>(db_mod, 4), 4u, 1u), 0.0, sym_st,
+                               MutMatRef<f64>(MutArrayRef<f64>(db_rx, 4), 4u, 1u))
+              .is_ok());
+    for (usize i = 0u; i < 4u; ++i) CHECK_NEAR(db_rx[i], db_in[i], 1e-12);
+
+    const auto poly_res = cm::crc_parse_poly_text("z^3 + 1");
+    CHECK(poly_res.is_ok() && poly_res->size() == 4u);
+    const u8 msg4[4] = {1u, 0u, 1u, 1u};
+    u8 cw7[7]{};
+    u8 out4[4]{};
+    bool err_flag = true;
+    CHECK(cm::crc_generate(msg4, poly_res->as_ref(), cw7).is_ok());
+    CHECK(cm::crc_detect(cw7, poly_res->as_ref(), out4, err_flag).is_ok() && !err_flag);
+    cw7[0] ^= 1u;
+    CHECK(cm::crc_detect(cw7, poly_res->as_ref(), out4, err_flag).is_ok() && err_flag);
+
+    // IQ imbalance & SNR conversion
+    const c64 iq_in[1] = {c64(1.0, 1.0)};
+    c64 iq_out[1]{};
+    CHECK(cm::iq_imbalance(iq_in, 2.0, 25.0, iq_out).is_ok());
+    CHECK_NEAR(iq_out[0].real(), 0.9025096608, 1e-4);
+    CHECK_NEAR(iq_out[0].imag(), 0.6273026273, 1e-4);
+
+    const f64 snr_in[1] = {0.0};
+    f64 snr_out[1]{};
+    CHECK(cm::convert_snr_array(snr_in, cm::SnrMode::EbNo, cm::SnrMode::EsNo, 2, snr_out).is_ok());
+    CHECK_NEAR(snr_out[0], 3.010299956639812, 1e-12);
+
+    // SymbolSync smoke
+    cm::SymbolSyncState sst;
+    c64 sync_in[20]{};
+    for (usize i = 0u; i < 20u; ++i) sync_in[i] = c64(1.0, 1.0);
+    Array<c64> syms_out;
+    CHECK(cm::symbol_sync_step(sync_in, 2, 0.7071, 0.01, 2.7, true, sst, syms_out).is_ok());
+    CHECK(!syms_out.empty());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -776,6 +858,7 @@ int main(int argc, char** argv) {
     test_mil188_and_channel();
     test_hardening_regressions();
     test_apsk_pulse_base_helpers();
+    test_stage4a_kernels();
 
     if (g_failures == 0) {
         keel::println("ALL stem::comm TESTS PASSED");

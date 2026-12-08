@@ -241,4 +241,32 @@ Error vitdec_hard(ByteRef code_bits, MatRef<u32> next_states, MatRef<u32> output
     return Error::ok();
 }
 
+bool validate_trellis_tables(ArrayRef<f64> next_states, ArrayRef<f64> outputs,
+                             usize num_states, usize num_output_symbols) noexcept {
+    const usize n = next_states.size();
+    if (outputs.size() != n) return false;
+    const f64 ns_f = as<f64>(num_states);
+    const f64 no_f = as<f64>(num_output_symbols);
+    for (usize i = 0u; i < n; ++i) {
+        const f64 v = next_states[i];
+        const f64 w = outputs[i];
+        if (!keel::is_finite(v) || v < 0.0 || v >= ns_f || !keel::is_integer(v)) return false;
+        if (!keel::is_finite(w) || w < 0.0 || w >= no_f || !keel::is_integer(w)) return false;
+    }
+    return true;
+}
+
+Error read_trellis_tables(ArrayRef<f64> next_states, ArrayRef<f64> outputs,
+                          MutArrayRef<u32> out_ns, MutArrayRef<u32> out_out) noexcept {
+    const usize n = next_states.size();
+    if (outputs.size() != n || out_ns.size() < n || out_out.size() < n) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0u; i < n; ++i) {
+        out_ns[i] = as<u32>(next_states[i]);
+        out_out[i] = as<u32>(outputs[i]);
+    }
+    return Error::ok();
+}
+
 } // namespace stem::comm

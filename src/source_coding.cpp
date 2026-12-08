@@ -711,4 +711,200 @@ Result<DpcmOptResult> dpcm_opt(ArrayRef<f64> training, i32 order, ArrayRef<f64> 
     return dpcm_opt_impl(training, order, init_codebook, 0, alloc);
 }
 
+usize arith_min_word_len(ArrayRef<u64> counts) noexcept {
+    u64 total = 0ULL;
+    for (usize i = 0u; i < counts.size(); ++i) total += counts[i];
+    return as<usize>(ceil_log2_u64(total) + 2);
+}
+
+Error huffman_validate_probs(ArrayRef<f64> probs) noexcept {
+    f64 sum = 0.0;
+    for (usize i = 0u; i < probs.size(); ++i) {
+        const f64 p = probs[i];
+        if (!(p >= 0.0 && p <= 1.0)) return ErrorCode::InvalidArgument;
+        sum += p;
+    }
+    if (keel::abs(sum - 1.0) > keel::sqrt(Limits<f64>::kEpsilon)) return ErrorCode::OutOfRange;
+    return Error::ok();
+}
+
+Error huffman_map_symbols(ArrayRef<f64> sig, ArrayRef<f64> dict_syms,
+                          MutArrayRef<usize> out_idx) noexcept {
+    if (out_idx.size() < sig.size()) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < sig.size(); ++i) {
+        const f64 s = sig[i];
+        bool found = false;
+        for (usize k = 0u; k < dict_syms.size(); ++k) {
+            if (dict_syms[k] == s) {
+                out_idx[i] = k;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return ErrorCode::InvalidData;
+    }
+    return Error::ok();
+}
+
+Error huffman_unmap_symbols(ArrayRef<usize> sym_idx, ArrayRef<f64> dict_syms,
+                            MutArrayRef<f64> out_sig) noexcept {
+    if (out_sig.size() < sym_idx.size()) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < sym_idx.size(); ++i) {
+        if (sym_idx[i] >= dict_syms.size()) return ErrorCode::OutOfRange;
+        out_sig[i] = dict_syms[sym_idx[i]];
+    }
+    return Error::ok();
+}
+
+Error dpcm_validate_indices(ArrayRef<f64> indx, usize codebook_size,
+                            MutArrayRef<usize> out_idx) noexcept {
+    if (out_idx.size() < indx.size()) return ErrorCode::InvalidArgument;
+    const f64 k_f = as<f64>(codebook_size);
+    for (usize i = 0u; i < indx.size(); ++i) {
+        const f64 v = indx[i];
+        if (!keel::is_finite(v) || !(v >= 0.0) || v >= k_f) return ErrorCode::OutOfRange;
+        out_idx[i] = as<usize>(v);
+    }
+    return Error::ok();
+}
+
+bool has_positive_range(ArrayRef<f64> v) noexcept {
+    if (v.empty()) return false;
+    f64 min_v = v[0];
+    f64 max_v = v[0];
+    for (usize i = 1u; i < v.size(); ++i) {
+        if (v[i] < min_v) min_v = v[i];
+        if (v[i] > max_v) max_v = v[i];
+    }
+    return max_v > min_v;
+}
+
+Error parse_randsrc_alphabet(MatRef<c64> raw, bool raw_complex, Array<c64>& out_alpha,
+                             Array<f64>& out_cdf, bool& out_complex) {
+    const usize r = raw.rows();
+    const usize c = raw.cols();
+    if ((r != 1u && r != 2u) || c == 0u) return ErrorCode::InvalidArgument;
+    out_alpha.resize(c);
+    out_cdf.resize(c);
+    const c64* ptr = raw.data();
+    bool any_imag = false;
+    if (r == 1u) {
+        for (usize k = 0u; k < c; ++k) {
+            out_alpha[k] = ptr[k];
+            if (ptr[k].imag() != 0.0) any_imag = true;
+            out_cdf[k] = as<f64>(k + 1u) / as<f64>(c);
+        }
+        out_complex = raw_complex && any_imag;
+        return Error::ok();
+    }
+    f64 sum = 0.0;
+    for (usize k = 0u; k < c; ++k) {
+        const c64 sym = ptr[k * r + 0u];
+        const c64 pkc = ptr[k * r + 1u];
+        const f64 pk = pkc.real();
+        if (pkc.imag() != 0.0 || !(pk >= 0.0 && pk <= 1.0)) return ErrorCode::InvalidData;
+        out_alpha[k] = sym;
+        if (sym.imag() != 0.0) any_imag = true;
+        sum += pk;
+        out_cdf[k] = sum;
+    }
+    if (keel::abs(sum - 1.0) > keel::sqrt(Limits<f64>::kEpsilon)) return ErrorCode::OutOfRange;
+    out_complex = raw_complex && any_imag;
+    return Error::ok();
+}
+
+Error sample_cdf_real(ArrayRef<c64> alpha, ArrayRef<f64> cdf, ArrayRef<f64> uniforms,
+                      MutArrayRef<f64> out) noexcept {
+    if (alpha.empty() || alpha.size() != cdf.size() || uniforms.size() < out.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize k_cnt = alpha.size();
+    for (usize i = 0u; i < out.size(); ++i) {
+        const f64 r = uniforms[i];
+        usize idx = 0u;
+        while (idx + 1u < k_cnt && r >= cdf[idx]) ++idx;
+        out[i] = alpha[idx].real();
+    }
+    return Error::ok();
+}
+
+Error sample_cdf_complex(ArrayRef<c64> alpha, ArrayRef<f64> cdf, ArrayRef<f64> uniforms,
+                         MutArrayRef<c64> out) noexcept {
+    if (alpha.empty() || alpha.size() != cdf.size() || uniforms.size() < out.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize k_cnt = alpha.size();
+    for (usize i = 0u; i < out.size(); ++i) {
+        const f64 r = uniforms[i];
+        usize idx = 0u;
+        while (idx + 1u < k_cnt && r >= cdf[idx]) ++idx;
+        out[i] = alpha[idx];
+    }
+    return Error::ok();
+}
+
+Error parse_randerr_spec(MatRef<f64> raw, usize n, Array<i32>& out_counts, Array<f64>& out_cdf) {
+    const usize r = raw.rows();
+    const usize c = raw.cols();
+    if ((r != 1u && r != 2u) || c == 0u) return ErrorCode::InvalidArgument;
+    out_counts.clear();
+    out_cdf.clear();
+    out_counts.reserve(c);
+    out_cdf.reserve(c);
+    const f64* ptr = raw.data();
+    if (r == 1u) {
+        for (usize k = 0u; k < c; ++k) {
+            const f64 v = ptr[k];
+            if (!(v >= 0.0) || !keel::is_integer(v)) return ErrorCode::InvalidData;
+            if (as<usize>(v) > n) return ErrorCode::OutOfRange;
+            out_counts.push_back(as<i32>(v));
+            out_cdf.push_back(as<f64>(k + 1u) / as<f64>(c));
+        }
+        return Error::ok();
+    }
+    f64 sum = 0.0;
+    for (usize k = 0u; k < c; ++k) {
+        const f64 v = ptr[k * r + 0u];
+        const f64 p = ptr[k * r + 1u];
+        if (!(v >= 0.0) || !keel::is_integer(v)) return ErrorCode::InvalidData;
+        if (as<usize>(v) > n) return ErrorCode::OutOfRange;
+        if (!(p >= 0.0 && p <= 1.0)) return ErrorCode::InvalidArgument;
+        out_counts.push_back(as<i32>(v));
+        sum += p;
+        out_cdf.push_back(sum);
+    }
+    if (keel::abs(sum - 1.0) > keel::sqrt(Limits<f64>::kEpsilon)) return ErrorCode::OutOfRange;
+    return Error::ok();
+}
+
+Error fill_randerr_from_uniforms(ArrayRef<i32> counts, ArrayRef<f64> cdf, ArrayRef<f64> uniforms,
+                                 MutMatRef<f64> out_col_major, Allocator* alloc) {
+    const usize m = out_col_major.rows();
+    const usize n = out_col_major.cols();
+    const usize k_cnt = counts.size();
+    if (k_cnt == 0u || cdf.size() != k_cnt || uniforms.size() < m * (n + 1u)) {
+        return ErrorCode::InvalidArgument;
+    }
+    f64* dst = out_col_major.data();
+    keel::zero_n(dst, m * n);
+    if (m == 0u || n == 0u) return Error::ok();
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<usize> p(n, 0u, scratch.allocator());
+    for (usize i = 0u; i < m; ++i) {
+        const f64* row_u = uniforms.data() + i * (n + 1u);
+        const f64 u = row_u[0];
+        usize k = 0u;
+        while (k + 1u < k_cnt && u >= cdf[k]) ++k;
+        const usize num = as<usize>(counts[k]);
+        const f64* rs = row_u + 1u;
+        keel::iota(p, usize{0});
+        keel::sort(p, [&](usize a, usize b) { return rs[a] < rs[b]; });
+        for (usize j = 0u; j < n; ++j) {
+            dst[i + j * m] = (p[j] < num) ? 1.0 : 0.0;
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::comm

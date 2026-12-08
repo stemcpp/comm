@@ -93,6 +93,7 @@ add_library(stem_comm STATIC
     src/source_coding.cpp
     src/fsk_ofdm_apsk.cpp
     src/mil188_channel.cpp
+    src/system_objects.cpp
 )
 add_library(stem::comm ALIAS stem_comm)
 

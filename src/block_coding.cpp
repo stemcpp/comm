@@ -3,6 +3,7 @@
 #include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/array.h"
+#include "keel/math.h"
 
 using namespace keel;
 
@@ -543,6 +544,116 @@ Error block_decode(MatRef<u8> code_words, MatRef<u8> g, MatRef<u8> h, MutMatRef<
             err_counts[w] = cnt;
         }
     }
+    return Error::ok();
+}
+
+Result<u64> pack_prim_poly_mask(ArrayRef<f64> bits, i32 m) noexcept {
+    if (m < 2 || m > 62 || bits.size() != as<usize>(m) + 1u) return ErrorCode::InvalidArgument;
+    u64 pmask = 0ULL;
+    for (usize j = 0u; j < bits.size(); ++j) {
+        if (bits[j] != 0.0) pmask |= (1ULL << j);
+    }
+    if ((pmask & 1ULL) == 0ULL || (pmask & (1ULL << as<u32>(m))) == 0ULL) {
+        return ErrorCode::InvalidArgument;
+    }
+    return pmask;
+}
+
+Result<i32> parse_cyclgen_poly(ArrayRef<f64> raw, MutArrayRef<u8> out_bits) noexcept {
+    if (out_bits.size() < raw.size()) return ErrorCode::InvalidArgument;
+    i32 deg = -1;
+    for (usize i = 0u; i < raw.size(); ++i) {
+        if (raw[i] != 0.0) {
+            out_bits[i] = 1u;
+            deg = as<i32>(i);
+        } else {
+            out_bits[i] = 0u;
+        }
+    }
+    return deg;
+}
+
+bool validate_binary_01(ArrayRef<f64> v) noexcept {
+    for (usize i = 0u; i < v.size(); ++i) {
+        if (v[i] != 0.0 && v[i] != 1.0) return false;
+    }
+    return true;
+}
+
+Error pack_block_words_decimal(ArrayRef<f64> vals, usize bits_per_word,
+                               MutMatRef<u8> out_words) noexcept {
+    const usize nw = vals.size();
+    if (bits_per_word == 0u || bits_per_word > 62u ||
+        out_words.rows() != nw || out_words.cols() != bits_per_word) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 maxv = as<f64>((1ULL << as<u32>(bits_per_word)) - 1ULL);
+    u8* dst = out_words.data();
+    for (usize w = 0u; w < nw; ++w) {
+        const f64 x = vals[w];
+        if (!keel::is_finite(x) || x < 0.0 || x > maxv || !keel::is_integer(x)) {
+            return ErrorCode::InvalidArgument;
+        }
+        const u64 xi = as<u64>(x);
+        for (usize p = 0u; p < bits_per_word; ++p) {
+            dst[p * nw + w] = as<u8>((xi >> p) & 1ULL);
+        }
+    }
+    return Error::ok();
+}
+
+Error unpack_block_words_decimal(MatRef<u8> words, MutArrayRef<f64> out_vals) noexcept {
+    const usize nw = words.rows();
+    const usize nbits = words.cols();
+    if (out_vals.size() < nw) return ErrorCode::InvalidArgument;
+    const u8* src = words.data();
+    for (usize w = 0u; w < nw; ++w) {
+        f64 v = 0.0;
+        for (usize p = 0u; p < nbits; ++p) {
+            if (src[p * nw + w] != 0u) v += keel::pow(2.0, as<f64>(p));
+        }
+        out_vals[w] = v;
+    }
+    return Error::ok();
+}
+
+Error pack_block_words_binary_vec(ArrayRef<f64> bits, usize word_len,
+                                  MutMatRef<u8> out_words) noexcept {
+    if (word_len == 0u) return ErrorCode::InvalidArgument;
+    const usize nw = out_words.rows();
+    if (out_words.cols() != word_len || nw * word_len < bits.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    u8* dst = out_words.data();
+    keel::zero_n(dst, nw * word_len);
+    for (usize i = 0u; i < bits.size(); ++i) {
+        const usize w = i / word_len;
+        const usize p = i % word_len;
+        dst[p * nw + w] = (bits[i] != 0.0) ? 1u : 0u;
+    }
+    return Error::ok();
+}
+
+Error unpack_block_words_binary_vec(MatRef<u8> words, MutArrayRef<f64> out_bits) noexcept {
+    const usize nw = words.rows();
+    const usize word_len = words.cols();
+    if (out_bits.size() < nw * word_len) return ErrorCode::InvalidArgument;
+    const u8* src = words.data();
+    for (usize w = 0u; w < nw; ++w) {
+        for (usize c = 0u; c < word_len; ++c) {
+            out_bits[w * word_len + c] = as<f64>(src[c * nw + w]);
+        }
+    }
+    return Error::ok();
+}
+
+Error pack_block_words_transpose(MatRef<u8> words, MutMatRef<f64> out_mat) noexcept {
+    const usize nw = words.rows();
+    const usize nbits = words.cols();
+    if (out_mat.rows() != nw || out_mat.cols() != nbits) return ErrorCode::InvalidArgument;
+    const u8* src = words.data();
+    f64* dst = out_mat.data();
+    for (usize i = 0u; i < nw * nbits; ++i) dst[i] = as<f64>(src[i]);
     return Error::ok();
 }
 
