@@ -838,6 +838,23 @@ void test_stage4a_kernels() {
     Array<c64> syms_out;
     CHECK(cm::symbol_sync_step(sync_in, 2, 0.7071, 0.01, 2.7, true, sst, syms_out).is_ok());
     CHECK(!syms_out.empty());
+
+    // Wave 5 channel power / sigma helpers
+    CHECK_NEAR(cm::db_to_linear_power(0.0, false), 1.0, 1e-15);
+    CHECK_NEAR(cm::db_to_linear_power(10.0, false), 10.0, 1e-14);
+    CHECK_NEAR(cm::db_to_linear_power(30.0, true), 1.0, 1e-15);
+    CHECK_NEAR(cm::db_to_linear_power(0.0, true), 1e-3, 1e-18);
+
+    CHECK_NEAR(cm::awgn_noise_sigma(10.0, 0.0, false), keel::sqrt(0.1), 1e-15);
+    CHECK_NEAR(cm::awgn_noise_sigma(10.0, 0.0, true), keel::sqrt(0.05), 1e-15);
+    CHECK_NEAR(cm::awgn_noise_sigma(20.0, 10.0, false), keel::sqrt(0.1), 1e-15);
+
+    CHECK_NEAR(cm::wgn_noise_sigma(0.0, false, false, false), 1.0, 1e-15);
+    CHECK_NEAR(cm::wgn_noise_sigma(0.0, false, false, true), keel::sqrt(0.5), 1e-15);
+    CHECK_NEAR(cm::wgn_noise_sigma(30.0, true, false, false), 1.0, 1e-15);
+    CHECK_NEAR(cm::wgn_noise_sigma(4.0, false, true, false), 2.0, 1e-15);
+    CHECK_NEAR(cm::wgn_noise_sigma(4.0, false, true, true), keel::sqrt(2.0), 1e-15);
+    CHECK_NEAR(cm::wgn_noise_sigma(-5.0, false, true, false), 0.0, 1e-15);
 }
 
 } // namespace

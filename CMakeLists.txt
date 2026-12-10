@@ -25,7 +25,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        b2a0535ab512ae6d363905aad000e6f4dc52f352
+        GIT_TAG        2714eebb64c58fbcd5ca1da3249ca150557042a1
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -79,7 +79,7 @@ if(NOT TARGET stem::signal)
     FetchContent_Declare(
         stem_signal
         GIT_REPOSITORY https://github.com/stemcpp/signal.git
-        GIT_TAG        6c9c9a65be6de932dfdb2c5a5245fd4b955c62d2
+        GIT_TAG        81f1bee12099b72e3aadef90da838146e181614c
     )
     FetchContent_MakeAvailable(stem_signal)
 endif()

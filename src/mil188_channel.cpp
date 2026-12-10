@@ -263,6 +263,26 @@ Result<f64> noise_bw(ArrayRef<f64> b, ArrayRef<f64> a, i32 n_samp, f64 fs) noexc
     return (ref_h2 > 0.0) ? (fs * sum_h2 / ref_h2 / nd) : 0.0;
 }
 
+f64 db_to_linear_power(f64 val_db, bool is_dbm) noexcept {
+    const f64 dbw = is_dbm ? (val_db - 30.0) : val_db;
+    return keel::pow(10.0, dbw / 10.0);
+}
+
+f64 awgn_noise_sigma(f64 snr_db, f64 sig_pow_db, bool is_complex) noexcept {
+    const f64 sig_pow = db_to_linear_power(sig_pow_db, false);
+    const f64 snr_lin = db_to_linear_power(snr_db, false);
+    const f64 noise_pow = sig_pow / snr_lin;
+    return keel::sqrt(is_complex ? (noise_pow * 0.5) : noise_pow);
+}
+
+f64 wgn_noise_sigma(f64 p_val, bool is_dbm, bool is_linear, bool is_complex) noexcept {
+    f64 power_lin = is_linear ? p_val : db_to_linear_power(p_val, is_dbm);
+    if (power_lin < 0.0) {
+        power_lin = 0.0;
+    }
+    return keel::sqrt(is_complex ? (power_lin * 0.5) : power_lin);
+}
+
 f64 avg_power_real(ArrayRef<f64> x) noexcept {
     if (x.empty()) return 0.0;
     f64 s = 0.0;

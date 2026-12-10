@@ -492,6 +492,9 @@ enum class SnrMode : u8 {
 [[nodiscard]] Error apsk_gray_mapping(ArrayRef<usize> ring_sizes, MutArrayRef<i32> out) noexcept;
 
 // Channel power, BSC, Rician/Rayleigh fading, array metrics, SNR conversion, IQ/eye/scatter.
+[[nodiscard]] f64 db_to_linear_power(f64 val_db, bool is_dbm) noexcept;
+[[nodiscard]] f64 awgn_noise_sigma(f64 snr_db, f64 sig_pow_db, bool is_complex) noexcept;
+[[nodiscard]] f64 wgn_noise_sigma(f64 p_val, bool is_dbm, bool is_linear, bool is_complex) noexcept;
 [[nodiscard]] f64 avg_power_real(ArrayRef<f64> x) noexcept;
 [[nodiscard]] f64 avg_power_complex(ArrayRef<c64> x) noexcept;
 [[nodiscard]] Error apply_bsc(ArrayRef<f64> x, ArrayRef<f64> uniforms, f64 p,
