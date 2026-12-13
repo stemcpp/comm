@@ -538,16 +538,16 @@ void dump_reference() {
     // 1. PSK / DPSK / PAM / QAM / modnorm
     const i32 s8[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     c64 psk8_g[8]{}, psk8_b[8]{};
-    (void)cm::psk_mod(s8, 8, kPi * 0.125, cm::SymbolOrder::Gray, psk8_g);
-    (void)cm::psk_mod(s8, 8, 0.0, cm::SymbolOrder::Binary, psk8_b);
+    keel::discard(cm::psk_mod(s8, 8, kPi * 0.125, cm::SymbolOrder::Gray, psk8_g));
+    keel::discard(cm::psk_mod(s8, 8, 0.0, cm::SymbolOrder::Binary, psk8_b));
     print_c64_vec("PSK8_GRAY", psk8_g);
     print_c64_vec("PSK8_BIN", psk8_b);
 
     const i32 s4[6] = {0, 3, 2, 1, 3, 0};
     c64 dpsk4[6]{}, pam4_g[6]{}, pam4_b[6]{};
-    (void)cm::dpsk_mod(s4, 4, 0.25, cm::SymbolOrder::Gray, dpsk4);
-    (void)cm::pam_mod(s4, 4, 0.3, cm::SymbolOrder::Gray, pam4_g);
-    (void)cm::pam_mod(s4, 4, 0.0, cm::SymbolOrder::Binary, pam4_b);
+    keel::discard(cm::dpsk_mod(s4, 4, 0.25, cm::SymbolOrder::Gray, dpsk4));
+    keel::discard(cm::pam_mod(s4, 4, 0.3, cm::SymbolOrder::Gray, pam4_g));
+    keel::discard(cm::pam_mod(s4, 4, 0.0, cm::SymbolOrder::Binary, pam4_b));
     print_c64_vec("DPSK4_GRAY", dpsk4);
     print_c64_vec("PAM4_GRAY", pam4_g);
     print_c64_vec("PAM4_BIN", pam4_b);
@@ -555,25 +555,25 @@ void dump_reference() {
     i32 s16[16]{};
     for (i32 i = 0; i < 16; ++i) s16[as<usize>(i)] = i;
     c64 qam16_g[16]{}, qam16_u[16]{}, qam16_b[16]{};
-    (void)cm::qam_mod(s16, 16, cm::SymbolOrder::Gray, false, qam16_g);
-    (void)cm::qam_mod(s16, 16, cm::SymbolOrder::Gray, true, qam16_u);
-    (void)cm::qam_mod(s16, 16, cm::SymbolOrder::Binary, false, qam16_b);
+    keel::discard(cm::qam_mod(s16, 16, cm::SymbolOrder::Gray, false, qam16_g));
+    keel::discard(cm::qam_mod(s16, 16, cm::SymbolOrder::Gray, true, qam16_u));
+    keel::discard(cm::qam_mod(s16, 16, cm::SymbolOrder::Binary, false, qam16_b));
     print_c64_vec("QAM16_GRAY_RAW", qam16_g);
     print_c64_vec("QAM16_GRAY_UNIT", qam16_u);
     print_c64_vec("QAM16_BIN_RAW", qam16_b);
 
     c64 pam8_g[8]{};
-    (void)cm::pam_mod(s8, 8, 0.0, cm::SymbolOrder::Gray, pam8_g);
+    keel::discard(cm::pam_mod(s8, 8, 0.0, cm::SymbolOrder::Gray, pam8_g));
     print_c64_vec("PAM8_GRAY", pam8_g);
 
     i32 s64[64]{};
     for (i32 i = 0; i < 64; ++i) s64[as<usize>(i)] = i;
     c64 qam64_g[64]{};
-    (void)cm::qam_mod(s64, 64, cm::SymbolOrder::Gray, false, qam64_g);
+    keel::discard(cm::qam_mod(s64, 64, cm::SymbolOrder::Gray, false, qam64_g));
     print_c64_vec("QAM64_GRAY_RAW", qam64_g);
 
     c64 fsk8_g[8 * 8]{};
-    (void)cm::fsk_mod(s8, 8, 100.0, 8, 16000.0, true, cm::SymbolOrder::Gray, fsk8_g);
+    keel::discard(cm::fsk_mod(s8, 8, 100.0, 8, 16000.0, true, cm::SymbolOrder::Gray, fsk8_g));
     print_c64_vec("FSK8_GRAY_CONT", fsk8_g);
 
     const f64 mn_vals[2] = {
@@ -584,10 +584,10 @@ void dump_reference() {
 
     // 2. Pulse shaping & companding
     f64 rrc_25[49]{}, rrc_0[49]{}, rc_50[49]{}, g_30[25]{};
-    (void)cm::rcos_design(0.25, 6, 8, cm::RcosShape::Sqrt, rrc_25);
-    (void)cm::rcos_design(0.0, 6, 8, cm::RcosShape::Sqrt, rrc_0);
-    (void)cm::rcos_design(0.5, 6, 8, cm::RcosShape::Normal, rc_50);
-    (void)cm::gauss_design(0.3, 3, 8, g_30);
+    keel::discard(cm::rcos_design(0.25, 6, 8, cm::RcosShape::Sqrt, rrc_25));
+    keel::discard(cm::rcos_design(0.0, 6, 8, cm::RcosShape::Sqrt, rrc_0));
+    keel::discard(cm::rcos_design(0.5, 6, 8, cm::RcosShape::Normal, rc_50));
+    keel::discard(cm::gauss_design(0.3, 3, 8, g_30));
     print_f64_vec("RCOS_SQRT_025", rrc_25);
     print_f64_vec("RCOS_SQRT_000", rrc_0);
     print_f64_vec("RCOS_NORM_050", rc_50);
@@ -595,10 +595,10 @@ void dump_reference() {
 
     const f64 cx[6] = {-1.0, -0.4, -0.005, 0.0, 0.25, 0.9};
     f64 mu_c[6]{}, mu_e[6]{}, a_c[6]{}, a_e[6]{};
-    (void)cm::compand(cx, 255.0, 1.0, cm::CompandMode::MuCompress, mu_c);
-    (void)cm::compand(mu_c, 255.0, 1.0, cm::CompandMode::MuExpand, mu_e);
-    (void)cm::compand(cx, 87.6, 1.0, cm::CompandMode::ACompress, a_c);
-    (void)cm::compand(a_c, 87.6, 1.0, cm::CompandMode::AExpand, a_e);
+    keel::discard(cm::compand(cx, 255.0, 1.0, cm::CompandMode::MuCompress, mu_c));
+    keel::discard(cm::compand(mu_c, 255.0, 1.0, cm::CompandMode::MuExpand, mu_e));
+    keel::discard(cm::compand(cx, 87.6, 1.0, cm::CompandMode::ACompress, a_c));
+    keel::discard(cm::compand(a_c, 87.6, 1.0, cm::CompandMode::AExpand, a_e));
     print_f64_vec("COMPAND_MU_C", mu_c);
     print_f64_vec("COMPAND_MU_E", mu_e);
     print_f64_vec("COMPAND_A_C", a_c);
@@ -622,7 +622,7 @@ void dump_reference() {
     print_u8_vec("CYCLGEN_NOSYS_G", cyc_n.g.as_ref());
 
     u8 stbl[8 * 7]{};
-    (void)cm::syndtable(ham.h_view(), MutMatRef<u8>(stbl, 8, 7));
+    keel::discard(cm::syndtable(ham.h_view(), MutMatRef<u8>(stbl, 8, 7)));
     print_u8_vec("SYNDTABLE_HAMM3", stbl);
 
     // 4. Convolutional coding
@@ -632,10 +632,10 @@ void dump_reference() {
     print_u32_vec("TRELLIS_OUT", tr.outputs.as_ref());
     const u8 cmsg[10] = {1, 0, 1, 1, 0, 1, 0, 0, 0, 0};
     u8 cenc[20]{}, cdec[10]{};
-    (void)cm::convenc(cmsg, tr, cenc);
+    keel::discard(cm::convenc(cmsg, tr, cenc));
     print_u8_vec("CONVENC_6_7", cenc);
     cenc[3] ^= 1u;
-    (void)cm::vitdec_hard(cenc, tr, true, cdec);
+    keel::discard(cm::vitdec_hard(cenc, tr, true, cdec));
     print_u8_vec("VITDEC_6_7", cdec);
 
     // 5. Source coding (Huffman, Arithmetic, Quantiz, Lloyds, DPCM)
@@ -673,24 +673,24 @@ void dump_reference() {
     // 6. FSK, OFDM, APSK, PM/AM/FM/SSB
     const i32 fsk_in[4] = {0, 2, 3, 1};
     c64 fsk_cont[4 * 8]{}, fsk_disc[4 * 8]{};
-    (void)cm::fsk_mod(fsk_in, 4, 100.0, 8, 1600.0, true, cm::SymbolOrder::Binary, fsk_cont);
-    (void)cm::fsk_mod(fsk_in, 4, 100.0, 8, 1600.0, false, cm::SymbolOrder::Binary, fsk_disc);
+    keel::discard(cm::fsk_mod(fsk_in, 4, 100.0, 8, 1600.0, true, cm::SymbolOrder::Binary, fsk_cont));
+    keel::discard(cm::fsk_mod(fsk_in, 4, 100.0, 8, 1600.0, false, cm::SymbolOrder::Binary, fsk_disc));
     print_c64_vec("FSK4_CONT", fsk_cont);
     print_c64_vec("FSK4_DISC", fsk_disc);
 
     c64 ofdm_in[16]{};
     for (usize i = 0; i < 16; ++i) ofdm_in[i] = c64(as<f64>(i % 4) - 1.5, as<f64>(i / 4) - 1.5);
     c64 ofdm_tx[20]{};
-    (void)cm::ofdm_mod(MatRef<c64>(ofdm_in, 8, 2), 2, ofdm_tx);
+    keel::discard(cm::ofdm_mod(MatRef<c64>(ofdm_in, 8, 2), 2, ofdm_tx));
     print_c64_vec("OFDM_TX", ofdm_tx);
 
     f64 xsig[32]{}, y_pm[32]{}, y_am[32]{}, y_fm[32]{}, y_ssb_l[32]{}, y_ssb_u[32]{};
     for (usize i = 0; i < 32; ++i) xsig[i] = 0.4 * keel::sin(kTau * 50.0 * as<f64>(i) / 1000.0);
-    (void)cm::pm_mod(xsig, 200.0, 1000.0, 0.8, 0.2, y_pm);
-    (void)cm::am_mod(xsig, 200.0, 1000.0, 0.2, 1.5, y_am);
-    (void)cm::fm_mod(xsig, 200.0, 1000.0, 40.0, 0.2, y_fm);
-    (void)cm::ssb_mod(xsig, 200.0, 1000.0, 0.2, false, y_ssb_l);
-    (void)cm::ssb_mod(xsig, 200.0, 1000.0, 0.2, true, y_ssb_u);
+    keel::discard(cm::pm_mod(xsig, 200.0, 1000.0, 0.8, 0.2, y_pm));
+    keel::discard(cm::am_mod(xsig, 200.0, 1000.0, 0.2, 1.5, y_am));
+    keel::discard(cm::fm_mod(xsig, 200.0, 1000.0, 40.0, 0.2, y_fm));
+    keel::discard(cm::ssb_mod(xsig, 200.0, 1000.0, 0.2, false, y_ssb_l));
+    keel::discard(cm::ssb_mod(xsig, 200.0, 1000.0, 0.2, true, y_ssb_u));
     print_f64_vec("PM_MOD", y_pm);
     print_f64_vec("AM_MOD", y_am);
     print_f64_vec("FM_MOD", y_fm);
