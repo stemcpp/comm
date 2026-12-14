@@ -1,5 +1,8 @@
 #include "stem/comm.h"
 
+#include "keel/arena.h"
+#include "keel/array.h"
+#include "keel/bits.h"
 #include "keel/math.h"
 
 using namespace keel;
@@ -63,6 +66,36 @@ struct QamGrid {
         --k;
     }
     return QamGrid{order / k, k};
+}
+
+[[nodiscard]] c64 qam_point_rect_or_cross(i32 s, i32 k, bool gray) noexcept {
+    const i32 n_q = k / 2;
+    const i32 n_i = k - n_q;
+    const i32 ki = 1 << n_i;
+    const i32 kq = 1 << n_q;
+    const i32 col = s >> n_q;
+    const i32 row = s & (kq - 1);
+    const i32 gcol = gray ? as<i32>(from_gray(as<u32>(col))) : col;
+    const i32 grow = gray ? as<i32>(from_gray(as<u32>(row))) : row;
+    i32 iv = 2 * gcol - (ki - 1);
+    i32 qv = (kq - 1) - 2 * grow;
+    if ((k & 1) != 0 && k >= 5) {
+        const i32 mq = 1 << (n_q - 1);
+        const i32 ai = (iv < 0) ? -iv : iv;
+        const i32 aq = (qv < 0) ? -qv : qv;
+        if (ai > 3 * mq) {
+            const i32 si = (iv >= 0) ? 1 : -1;
+            const i32 sq = (qv >= 0) ? 1 : -1;
+            if (aq > mq) {
+                iv = si * (ai - 2 * mq);
+                qv = sq * (4 * mq - aq);
+            } else {
+                iv = si * (4 * mq - ai);
+                qv = sq * (2 * mq + aq);
+            }
+        }
+    }
+    return c64(as<f64>(iv), as<f64>(qv));
 }
 
 } // namespace
@@ -185,6 +218,24 @@ Error qam_mod(ArrayRef<i32> symbols, i32 order, SymbolOrder mapping, bool unit_p
             return ErrorCode::InvalidArgument;
         }
     }
+    const u32 ord_u = as<u32>(order);
+    if (keel::is_power_of_two(ord_u)) {
+        const i32 k = as<i32>(keel::countr_zero(ord_u));
+        const bool is_gray = (mapping == SymbolOrder::Gray);
+        f64 scale = 1.0;
+        if (unit_power) {
+            f64 sum_p = 0.0;
+            for (i32 s = 0; s < order; ++s) {
+                sum_p += keel::norm(qam_point_rect_or_cross(s, k, is_gray));
+            }
+            const f64 avg_p = sum_p / as<f64>(order);
+            scale = (avg_p > 0.0) ? (1.0 / keel::sqrt(avg_p)) : 1.0;
+        }
+        for (usize i = 0; i < n; ++i) {
+            out[i] = qam_point_rect_or_cross(symbols[i], k, is_gray) * scale;
+        }
+        return Error::ok();
+    }
     const QamGrid g = factor_qam_grid(order);
     f64 scale = 1.0;
     if (unit_power) {
@@ -211,6 +262,40 @@ Error qam_demod(ArrayRef<c64> samples, i32 order, SymbolOrder mapping, bool unit
     if (order < 4 || out.size() < samples.size()) {
         return ErrorCode::InvalidArgument;
     }
+    const u32 ord_u = as<u32>(order);
+    const usize n = samples.size();
+    if (keel::is_power_of_two(ord_u)) {
+        const i32 k = as<i32>(keel::countr_zero(ord_u));
+        if ((k & 1) != 0 && k >= 5) {
+            const bool is_gray = (mapping == SymbolOrder::Gray);
+            f64 scale = 1.0;
+            if (unit_power) {
+                f64 sum_p = 0.0;
+                for (i32 s = 0; s < order; ++s) {
+                    sum_p += keel::norm(qam_point_rect_or_cross(s, k, is_gray));
+                }
+                const f64 avg_p = sum_p / as<f64>(order);
+                scale = (avg_p > 0.0) ? (1.0 / keel::sqrt(avg_p)) : 1.0;
+            }
+            for (usize i = 0; i < n; ++i) {
+                const c64 yi = samples[i];
+                i32 best_s = 0;
+                f64 best_d2 = Limits<f64>::infinity();
+                for (i32 s = 0; s < order; ++s) {
+                    const c64 pt = qam_point_rect_or_cross(s, k, is_gray) * scale;
+                    const f64 dr = yi.real() - pt.real();
+                    const f64 di = yi.imag() - pt.imag();
+                    const f64 d2 = dr * dr + di * di;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_s = s;
+                    }
+                }
+                out[i] = best_s;
+            }
+            return Error::ok();
+        }
+    }
     const QamGrid g = factor_qam_grid(order);
     f64 scale = 1.0;
     if (unit_power) {
@@ -219,7 +304,6 @@ Error qam_demod(ArrayRef<c64> samples, i32 order, SymbolOrder mapping, bool unit
         const f64 pavg = ((ki_f * ki_f - 1.0) + (kq_f * kq_f - 1.0)) / 3.0;
         scale = (pavg > 0.0) ? (1.0 / keel::sqrt(pavg)) : 1.0;
     }
-    const usize n = samples.size();
     for (usize i = 0; i < n; ++i) {
         const f64 in_phase = samples[i].real() / scale;
         const f64 quad = samples[i].imag() / scale;
@@ -278,7 +362,7 @@ Error check_and_convert_symbols(ArrayRef<f64> x, i32 max_exclusive, MutArrayRef<
     const f64 hi = as<f64>(max_exclusive);
     for (usize i = 0u; i < x.size(); ++i) {
         const f64 xi = x[i];
-        if (!keel::is_finite(xi) || xi < 0.0 || xi >= hi) {
+        if (!keel::is_finite(xi) || !keel::is_integer(xi) || xi < 0.0 || xi >= hi) {
             return ErrorCode::OutOfRange;
         }
         out[i] = as<i32>(xi);
@@ -361,6 +445,181 @@ Error unpack_symbols_to_bits_2d(MatRef<f64> syms, usize bps, MutMatRef<f64> bits
                 dst[c * h + s * bps + b] = as<f64>(bit);
             }
         }
+    }
+    return Error::ok();
+}
+
+bool all_finite_integers_in_range(ArrayRef<f64> v, f64 lo, f64 hi) noexcept {
+    for (usize i = 0u; i < v.size(); ++i) {
+        const f64 x = v[i];
+        if (!keel::is_finite(x) || !keel::is_integer(x) || x < lo || x > hi) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validate_permutation_0_to_m(ArrayRef<f64> v, usize m, MutArrayRef<i32> out,
+                                 Allocator* alloc) {
+    if (m == 0u || v.size() != m || out.size() < m) return false;
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<u8> seen(m, 0u, scratch.allocator());
+    const f64 hi = as<f64>(m);
+    for (usize i = 0u; i < m; ++i) {
+        const f64 x = v[i];
+        if (!keel::is_finite(x) || !keel::is_integer(x) || x < 0.0 || x >= hi) {
+            return false;
+        }
+        const usize u = as<usize>(x);
+        if (seen[u] != 0u) return false;
+        seen[u] = 1u;
+        out[i] = as<i32>(u);
+    }
+    return true;
+}
+
+bool validate_msk_init_phases(ArrayRef<f64> phases) noexcept {
+    for (usize i = 0u; i < phases.size(); ++i) {
+        const f64 p = phases[i];
+        if (!keel::is_finite(p)) return false;
+        const f64 q = p / keel::kHalfPi;
+        if (keel::abs(q - keel::round(q)) > 1e-12) return false;
+    }
+    return true;
+}
+
+Error psk_constellation(i32 order, f64 phase_offset, SymbolOrder mapping,
+                        MutArrayRef<c64> out) noexcept {
+    if (order < 2 || !keel::is_finite(phase_offset) || out.size() < as<usize>(order)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 dphi = kTau / as<f64>(order);
+    const usize m = as<usize>(order);
+    for (usize s = 0u; s < m; ++s) {
+        const i32 k = symbol_to_idx(as<i32>(s), order, mapping);
+        const f64 theta = dphi * as<f64>(k) + phase_offset;
+        out[s] = c64(keel::cos(theta), keel::sin(theta));
+    }
+    return Error::ok();
+}
+
+Error qam_constellation(i32 order, SymbolOrder mapping, ArrayRef<i32> custom_map,
+                        bool unit_power, MutArrayRef<c64> out) noexcept {
+    if (order < 4 || !keel::is_power_of_two(as<u32>(order))) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize m = as<usize>(order);
+    if (out.size() < m) return ErrorCode::InvalidArgument;
+    const i32 k = as<i32>(keel::countr_zero(as<u32>(order)));
+    if (!custom_map.empty()) {
+        if (custom_map.size() != m) return ErrorCode::InvalidArgument;
+        for (usize pos = 0u; pos < m; ++pos) {
+            const i32 sym = custom_map[pos];
+            if (sym < 0 || as<usize>(sym) >= m) return ErrorCode::InvalidArgument;
+            out[as<usize>(sym)] = qam_point_rect_or_cross(as<i32>(pos), k, false);
+        }
+    } else {
+        const bool is_gray = (mapping == SymbolOrder::Gray);
+        for (usize s = 0u; s < m; ++s) {
+            out[s] = qam_point_rect_or_cross(as<i32>(s), k, is_gray);
+        }
+    }
+    if (unit_power) {
+        KEEL_TRY(scale_unit_power_complex(ArrayRef<c64>(out.data(), m), out));
+    }
+    return Error::ok();
+}
+
+Error mil188_constellation_scaled(i32 order, bool unit_power, MutArrayRef<c64> out) noexcept {
+    const ArrayRef<c64> raw = mil188_constellation(order);
+    if (raw.empty() || out.size() < raw.size()) return ErrorCode::InvalidArgument;
+    if (unit_power) {
+        return scale_unit_power_complex(raw, out);
+    }
+    for (usize i = 0u; i < raw.size(); ++i) {
+        out[i] = raw[i];
+    }
+    return Error::ok();
+}
+
+Error constellation_llr(ArrayRef<c64> samples, ArrayRef<c64> constellation, f64 noise_var,
+                        SoftDemodMode mode, MutArrayRef<f64> out_llr) noexcept {
+    const usize m = constellation.size();
+    if (m < 2u || !keel::is_power_of_two(m) || !keel::is_finite(noise_var) || !(noise_var > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize k = as<usize>(keel::countr_zero(m));
+    const usize n = samples.size();
+    if (out_llr.size() < n * k) return ErrorCode::InvalidArgument;
+    const f64 inv_n0 = -1.0 / noise_var;
+    const bool approx = (mode == SoftDemodMode::ApproxLlr);
+
+    for (usize idx = 0u; idx < n; ++idx) {
+        const c64 y = samples[idx];
+        for (usize j = 0u; j < k; ++j) {
+            const usize mask = usize(1) << (k - 1u - j);
+            f64 m0 = -Limits<f64>::infinity();
+            f64 m1 = -Limits<f64>::infinity();
+            for (usize s = 0u; s < m; ++s) {
+                const f64 dr = y.real() - constellation[s].real();
+                const f64 di = y.imag() - constellation[s].imag();
+                const f64 metric = (dr * dr + di * di) * inv_n0;
+                if ((s & mask) == 0u) {
+                    if (metric > m0) m0 = metric;
+                } else {
+                    if (metric > m1) m1 = metric;
+                }
+            }
+            if (approx) {
+                out_llr[idx * k + j] = m0 - m1;
+            } else {
+                f64 s0 = 0.0;
+                f64 s1 = 0.0;
+                for (usize s = 0u; s < m; ++s) {
+                    const f64 dr = y.real() - constellation[s].real();
+                    const f64 di = y.imag() - constellation[s].imag();
+                    const f64 metric = (dr * dr + di * di) * inv_n0;
+                    if ((s & mask) == 0u) {
+                        s0 += keel::exp(metric - m0);
+                    } else {
+                        s1 += keel::exp(metric - m1);
+                    }
+                }
+                out_llr[idx * k + j] = (m0 + keel::log(s0)) - (m1 + keel::log(s1));
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error dpsk_mod_2d(MatRef<i32> syms, i32 order, f64 phase_rot, SymbolOrder mapping,
+                  MutMatRef<c64> out) noexcept {
+    const usize rows = syms.rows();
+    const usize cols = syms.cols();
+    if (order < 2 || !keel::is_finite(phase_rot) || out.rows() != rows || out.cols() != cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32* src = syms.data();
+    c64* dst = out.data();
+    for (usize c = 0u; c < cols; ++c) {
+        KEEL_TRY(dpsk_mod(ArrayRef<i32>(src + c * rows, rows), order, phase_rot, mapping,
+                          MutArrayRef<c64>(dst + c * rows, rows)));
+    }
+    return Error::ok();
+}
+
+Error dpsk_demod_2d(MatRef<c64> samples, i32 order, f64 phase_rot, SymbolOrder mapping,
+                    MutMatRef<i32> out) noexcept {
+    const usize rows = samples.rows();
+    const usize cols = samples.cols();
+    if (order < 2 || !keel::is_finite(phase_rot) || out.rows() != rows || out.cols() != cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    const c64* src = samples.data();
+    i32* dst = out.data();
+    for (usize c = 0u; c < cols; ++c) {
+        KEEL_TRY(dpsk_demod(ArrayRef<c64>(src + c * rows, rows), order, phase_rot, mapping,
+                            MutArrayRef<i32>(dst + c * rows, rows)));
     }
     return Error::ok();
 }

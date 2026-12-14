@@ -36,6 +36,11 @@ enum class SymbolOrder : u8 {
     Binary = 1,
 };
 
+enum class SoftDemodMode : u8 {
+    ExactLlr = 0,
+    ApproxLlr = 1,
+};
+
 enum class NormMode : u8 {
     AveragePower = 0,
     PeakPower = 1,
@@ -190,6 +195,11 @@ struct ErrorStats {
                                MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error int_to_bit(ArrayRef<f64> ints, i32 n_bits, bool msb_first,
                                MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error bit_to_int_2d(MatRef<f64> bits, i32 n_bits, bool msb_first, bool is_signed,
+                                  MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error int_to_bit_2d(MatRef<f64> ints, i32 n_bits, bool msb_first,
+                                  MutMatRef<f64> out) noexcept;
+[[nodiscard]] bool validate_nonneg_integers(ArrayRef<f64> v) noexcept;
 [[nodiscard]] Error bi2de_2d(MatRef<f64> digits, i32 base, bool msb_first,
                              MutArrayRef<f64> out) noexcept;
 [[nodiscard]] usize de2bi_auto_width(ArrayRef<f64> vals, i32 base) noexcept;
@@ -197,6 +207,8 @@ struct ErrorStats {
                              MutMatRef<f64> out) noexcept;
 [[nodiscard]] Error vec2mat_rowmajor(ArrayRef<f64> v, usize cols, f64 pad_val,
                                      MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error vec2mat_rowmajor_complex(ArrayRef<c64> v, usize cols, c64 pad_val,
+                                             MutMatRef<c64> out) noexcept;
 
 // ============================================================================
 // Multiplicative Scrambling & Error Metrics
@@ -268,6 +280,8 @@ struct CyclPolyResult {
 [[nodiscard]] Result<CyclPolyResult> cyclpoly(i32 n, i32 k,
                                               CyclPolyMode mode = CyclPolyMode::Min,
                                               Allocator* alloc = nullptr);
+[[nodiscard]] Result<CyclPolyResult> cyclpoly_weight(i32 n, i32 k, i32 target_weight,
+                                                     Allocator* alloc = nullptr);
 
 // Cyclic code generator & parity-check matrices from ascending-power `gen_poly`.
 [[nodiscard]] Result<BlockCodeMatrices> cyclgen(i32 n, ByteRef gen_poly, bool systematic = true,
@@ -286,6 +300,9 @@ struct CyclPolyResult {
 [[nodiscard]] Error block_decode(MatRef<u8> code_words, MatRef<u8> g, MatRef<u8> h,
                                  MutMatRef<u8> msg_words, MutArrayRef<i32> err_counts = {},
                                  Allocator* alloc = nullptr);
+[[nodiscard]] Error block_decode_ex(MatRef<u8> code_words, MatRef<u8> g, MatRef<u8> h,
+                                    MutMatRef<u8> msg_words, MutArrayRef<i32> err_counts,
+                                    MutMatRef<u8> corrected_code, Allocator* alloc = nullptr);
 
 // ============================================================================
 // Convolutional Coding & Viterbi Decoding
@@ -319,11 +336,33 @@ struct Trellis {
 // Rate-1/n feed-forward convolutional trellis from constraint length K and octal code generators.
 [[nodiscard]] Result<Trellis> poly2trellis(i32 constraint_len, ArrayRef<u64> octal_generators,
                                            Allocator* alloc = nullptr);
+// Generalized rate-k/n (optionally recursive systematic / feedback) convolutional trellis.
+[[nodiscard]] Result<Trellis> poly2trellis(ArrayRef<i32> constraint_lens, MatRef<u64> octal_generators,
+                                           ArrayRef<u64> feedback_octal = {},
+                                           Allocator* alloc = nullptr);
 
 // Rate-1/n convolutional encoder (`out_bits` has length `msg_bits.size() * out_bits_per_sym`).
 [[nodiscard]] Error convenc(ByteRef msg_bits, const Trellis& trellis, MutByteRef out_bits) noexcept;
 [[nodiscard]] Error convenc(ByteRef msg_bits, MatRef<u32> next_states, MatRef<u32> outputs,
                             i32 out_bits_per_sym, MutByteRef out_bits) noexcept;
+[[nodiscard]] usize convenc_output_len(usize msg_bit_len, i32 in_bits_per_sym,
+                                       i32 out_bits_per_sym, ByteRef punc_pat) noexcept;
+[[nodiscard]] Error convenc_ex(ByteRef msg_bits, MatRef<u32> next_states, MatRef<u32> outputs,
+                               i32 in_bits_per_sym, i32 out_bits_per_sym, usize init_state,
+                               ByteRef punc_pat, MutByteRef out_bits,
+                               usize* final_state_out = nullptr) noexcept;
+
+enum class VitDecOpMode : u8 {
+    Trunc = 0,
+    Term = 1,
+    Cont = 2,
+};
+
+enum class VitDecType : u8 {
+    Hard = 0,
+    Unquant = 1,
+    Soft = 2,
+};
 
 // Rate-1/n hard-decision Viterbi decoder (`terminated == true` starts traceback at state 0).
 [[nodiscard]] Error vitdec_hard(ByteRef code_bits, const Trellis& trellis, bool terminated,
@@ -331,6 +370,16 @@ struct Trellis {
 [[nodiscard]] Error vitdec_hard(ByteRef code_bits, MatRef<u32> next_states, MatRef<u32> outputs,
                                 i32 out_bits_per_sym, bool terminated, MutByteRef out_bits,
                                 Allocator* alloc = nullptr);
+[[nodiscard]] Result<usize> vitdec_num_steps(usize rx_len, i32 out_bits_per_sym,
+                                             ByteRef punc_pat) noexcept;
+[[nodiscard]] Error vitdec_ex(ArrayRef<f64> rx_vals, MatRef<u32> next_states, MatRef<u32> outputs,
+                              i32 in_bits_per_sym, i32 out_bits_per_sym, usize tblen,
+                              VitDecOpMode op_mode, VitDecType dec_type, i32 nsdec,
+                              ByteRef punc_pat, ArrayRef<f64> init_metric,
+                              MatRef<u32> init_states, MatRef<u32> init_inputs,
+                              MutByteRef out_bits, MutArrayRef<f64> final_metric = {},
+                              MutMatRef<u32> final_states = {}, MutMatRef<u32> final_inputs = {},
+                              Allocator* alloc = nullptr);
 
 // ============================================================================
 // Source Coding (Huffman, Arithmetic, Quantization, Lloyd-Max, DPCM)
@@ -377,6 +426,10 @@ struct DpcmOptResult {
 };
 
 [[nodiscard]] Result<HuffmanDict> huffman_dict(ArrayRef<f64> probs, Allocator* alloc = nullptr);
+[[nodiscard]] Result<HuffmanDict> huffman_dict_ex(ArrayRef<f64> probs, usize n_ary = 2u,
+                                                  bool min_var = false, Allocator* alloc = nullptr);
+[[nodiscard]] Error copy_huffman_digits(ArrayRef<f64> in, MutArrayRef<u8> out) noexcept;
+[[nodiscard]] bool is_strictly_increasing(ArrayRef<f64> v) noexcept;
 [[nodiscard]] Result<Array<u8>> huffman_encode(ArrayRef<usize> sym_indices, const HuffmanDict& dict,
                                                Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<u8>> huffman_encode(ArrayRef<usize> sym_indices, ArrayRef<u32> offsets,
@@ -448,6 +501,59 @@ enum class AwgnMod : u8 {
 
 // Analytical BER in AWGN for `ebno_db` (dB), modulation family `mod`, and constellation size `order`.
 [[nodiscard]] Result<f64> ber_awgn(f64 ebno_db, AwgnMod mod, i32 order) noexcept;
+
+enum class AwgnModEx : u8 {
+    Psk = 0,
+    Oqpsk = 1,
+    Dpsk = 2,
+    Pam = 3,
+    Qam = 4,
+    Fsk = 5,
+    Msk = 6,
+    Cpfsk = 7,
+};
+
+struct BerSerResult {
+    f64 ber = 0.0;
+    f64 ser = 0.0;
+};
+
+enum class SnrModeEx : u8 {
+    EbNo = 0,
+    EsNo = 1,
+    Snr = 2,
+    SnrSc = 3,
+};
+
+enum class ErrCmpMode : u8 {
+    Overall = 0,
+    RowWise = 1,
+    ColWise = 2,
+};
+
+[[nodiscard]] Result<BerSerResult> ber_awgn_ex(f64 ebno_db, AwgnModEx mod, i32 order,
+                                               bool diff_or_noncoh, f64 mod_index = 0.5,
+                                               i32 k_min = 1) noexcept;
+[[nodiscard]] Error ber_awgn_ex_array(ArrayRef<f64> ebno_db, AwgnModEx mod, i32 order,
+                                      bool diff_or_noncoh, f64 mod_index, i32 k_min,
+                                      MutArrayRef<f64> out_ber,
+                                      MutArrayRef<f64> out_ser = {}) noexcept;
+[[nodiscard]] Error convert_snr_ex_array(ArrayRef<f64> snr_in, SnrModeEx in_mode, SnrModeEx out_mode,
+                                         f64 bits_per_symbol, f64 coding_rate, f64 sps,
+                                         f64 n_fft, f64 n_act, bool is_real_sig,
+                                         MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Result<f64> wgn_noise_sigma_ex(f64 p_val, f64 imp, bool is_dbm, bool is_linear,
+                                             bool is_complex) noexcept;
+[[nodiscard]] Error apply_bsc_ex(ArrayRef<f64> x, ArrayRef<f64> uniforms, f64 p,
+                                 MutArrayRef<f64> out_data,
+                                 MutArrayRef<f64> out_err = {}) noexcept;
+[[nodiscard]] Error bit_error_rate_2d(MatRef<f64> a, MatRef<f64> b, i32 bits_per_symbol,
+                                      ErrCmpMode mode, MutArrayRef<f64> counts,
+                                      MutArrayRef<f64> ratios,
+                                      MutMatRef<f64> loc = {}) noexcept;
+[[nodiscard]] Error sym_error_rate_2d(MatRef<f64> a, MatRef<f64> b, ErrCmpMode mode,
+                                      MutArrayRef<f64> counts, MutArrayRef<f64> ratios,
+                                      MutMatRef<f64> loc = {}) noexcept;
 
 // Equivalent noise bandwidth of discrete filter H(z) = B(z) / A(z) sampled over `n_samp` points.
 [[nodiscard]] Result<f64> noise_bw(ArrayRef<f64> b, ArrayRef<f64> a, i32 n_samp = 1024,
@@ -600,9 +706,87 @@ struct SymbolSyncState {
     i32 strobe_history = 0;
 };
 
+// SymbolSynchronizer end + Wave 4A-1 M01 Modulation/Demodulation/OFDM/MSK/APSK Kernels
 void symbol_sync_reset(SymbolSyncState& st) noexcept;
 [[nodiscard]] Error symbol_sync_step(ArrayRef<c64> x, i32 sps, f64 damping, f64 norm_loop_bw,
                                      f64 detector_gain, bool is_gardner, SymbolSyncState& st,
                                      Array<c64>& out_syms, Array<f64>* out_terr = nullptr);
+
+// Validation helpers for M01 digital/analog modulation.
+[[nodiscard]] bool all_finite_integers_in_range(ArrayRef<f64> v, f64 lo, f64 hi) noexcept;
+[[nodiscard]] bool validate_permutation_0_to_m(ArrayRef<f64> v, usize m, MutArrayRef<i32> out,
+                                               Allocator* alloc = nullptr);
+[[nodiscard]] bool validate_msk_init_phases(ArrayRef<f64> phases) noexcept;
+
+// Constellation generators & LLR / approx-LLR demodulation.
+[[nodiscard]] Error psk_constellation(i32 order, f64 phase_offset, SymbolOrder mapping,
+                                      MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error qam_constellation(i32 order, SymbolOrder mapping, ArrayRef<i32> custom_map,
+                                      bool unit_power, MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error mil188_constellation_scaled(i32 order, bool unit_power,
+                                         MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error constellation_llr(ArrayRef<c64> samples, ArrayRef<c64> constellation,
+                                      f64 noise_var, SoftDemodMode mode,
+                                      MutArrayRef<f64> out_llr) noexcept;
+
+// Per-column 2-D DPSK, FSK, and MSK (differential & non-differential) kernels.
+[[nodiscard]] Error dpsk_mod_2d(MatRef<i32> syms, i32 order, f64 phase_rot, SymbolOrder mapping,
+                                MutMatRef<c64> out) noexcept;
+[[nodiscard]] Error dpsk_demod_2d(MatRef<c64> samples, i32 order, f64 phase_rot, SymbolOrder mapping,
+                                  MutMatRef<i32> out) noexcept;
+[[nodiscard]] Error fsk_mod_2d(MatRef<i32> syms, i32 order, f64 freq_sep, i32 nsamp, f64 fs,
+                               bool continuous_phase, SymbolOrder mapping,
+                               MutMatRef<c64> out) noexcept;
+[[nodiscard]] Error fsk_demod_2d(MatRef<c64> samples, i32 order, f64 freq_sep, i32 nsamp, f64 fs,
+                                 SymbolOrder mapping, MutMatRef<i32> out,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error msk_mod_2d_channels(MatRef<u8> bits, i32 nsamp, bool nondiff,
+                                        ArrayRef<f64> init_phases, MutMatRef<c64> out,
+                                        MutArrayRef<f64> phase_out, Allocator* alloc = nullptr);
+[[nodiscard]] Error msk_demod_2d_channels(MatRef<c64> samples, i32 nsamp, bool nondiff,
+                                          ArrayRef<f64> init_phases, MutMatRef<u8> out_bits,
+                                          MutArrayRef<f64> phase_out,
+                                          MutMatRef<c64> state_out = {}) noexcept;
+
+// APSK contourwise-Gray mapping (rings >= 2, ring sizes divisible by 4, total pow2)
+// and mapped APSK constellation builder (symbol s maps to constellation[s]).
+[[nodiscard]] Error apsk_contourwise_gray_mapping(ArrayRef<usize> ring_sizes,
+                                                  MutArrayRef<i32> out) noexcept;
+[[nodiscard]] Error apsk_gray_mapping_strict(ArrayRef<usize> ring_sizes,
+                                             MutArrayRef<i32> out) noexcept;
+[[nodiscard]] Result<Array<c64>> apsk_constellation_mapped(ArrayRef<usize> ring_sizes,
+                                                            ArrayRef<f64> radii,
+                                                            ArrayRef<f64> phase_offsets,
+                                                            ArrayRef<i32> symbol_mapping,
+                                                            Allocator* alloc = nullptr);
+
+// Extended OFDM modulation & demodulation with ifftshift/fftshift, vector CP, nulls, pilots,
+// oversampling, symoffset compensation, and 3-D MIMO support.
+[[nodiscard]] Error ofdm_mod_ex(ArrayRef<c64> data_3d, usize n_data, usize n_sym, usize n_tx,
+                                usize nfft, ArrayRef<usize> cp_lens, ArrayRef<usize> null_idx0,
+                                ArrayRef<usize> pilot_idx0, ArrayRef<c64> pilots_3d,
+                                f64 os_factor, MutMatRef<c64> out_2d,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error ofdm_demod_ex(MatRef<c64> y_2d, usize nfft, ArrayRef<usize> cp_lens,
+                                  usize sym_offset, ArrayRef<usize> null_idx0,
+                                  ArrayRef<usize> pilot_idx0, f64 os_factor,
+                                  MutArrayRef<c64> data_out_3d, MutArrayRef<c64> pilots_out_3d,
+                                  Allocator* alloc = nullptr);
+
+// Coherent AM/SSB envelope detection with explicit custom LPF numerator/denominator.
+[[nodiscard]] Error coherent_demod_2d_lpf(MatRef<f64> y, f64 fc, f64 fs, f64 ini_phase,
+                                        f64 dc_offset, ArrayRef<f64> b, ArrayRef<f64> a,
+                                        MutMatRef<f64> out, Allocator* alloc = nullptr);
+
+// Complex rectangular pulse repetition & integrate-and-dump averaging.
+[[nodiscard]] Error rectpulse_2d_complex(MatRef<c64> x, usize n, MutMatRef<c64> out) noexcept;
+[[nodiscard]] Error intdump_2d_complex(MatRef<c64> x, usize n, MutMatRef<c64> out) noexcept;
+
+// OFDM parameter validation & 1-based-to-0-based index conversion helpers.
+[[nodiscard]] Error convert_ofdm_indices_1to0(ArrayRef<f64> raw, usize nfft,
+                                              MutArrayRef<usize> out) noexcept;
+[[nodiscard]] Error parse_ofdm_cplens(ArrayRef<f64> raw, usize n_sym, usize nfft,
+                                      MutArrayRef<usize> out) noexcept;
+[[nodiscard]] usize ofdm_total_samples(ArrayRef<usize> cp_lens, usize nfft, f64 os_factor) noexcept;
 
 } // namespace stem::comm

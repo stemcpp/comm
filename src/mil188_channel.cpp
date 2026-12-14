@@ -4,6 +4,7 @@
 
 #include "stem/comm.h"
 
+#include "keel/bits.h"
 #include "keel/math.h"
 
 using namespace keel;
@@ -185,40 +186,263 @@ Error mil188_qam_demod(ArrayRef<c64> samples, i32 order, MutArrayRef<i32> out) n
 f64 qfunc(f64 x) noexcept { return 0.5 * keel::erfc(x * kInvSqrt2); }
 
 Result<f64> ber_awgn(f64 ebno_db, AwgnMod mod, i32 order) noexcept {
-    if (is_nan(ebno_db) || order < 2) {
-        return ErrorCode::InvalidArgument;
-    }
-    const f64 ebno = keel::pow(10.0, ebno_db / 10.0);
-    const f64 md = as<f64>(order);
+    AwgnModEx mx = AwgnModEx::Psk;
     switch (mod) {
-    case AwgnMod::Psk: {
-        if (order == 2 || order == 4) {
-            return 0.5 * keel::erfc(keel::sqrt(ebno));
-        }
-        const f64 k = keel::log2(md);
-        const f64 arg = keel::sqrt(2.0 * k * ebno) * keel::sin(kPi / md);
-        return (2.0 / k) * 0.5 * keel::erfc(arg * kInvSqrt2);
+    case AwgnMod::Psk:  mx = AwgnModEx::Psk; break;
+    case AwgnMod::Qam:  mx = AwgnModEx::Qam; break;
+    case AwgnMod::Pam:  mx = AwgnModEx::Pam; break;
+    case AwgnMod::Fsk:  mx = AwgnModEx::Fsk; break;
+    case AwgnMod::Dpsk: mx = AwgnModEx::Dpsk; break;
     }
-    case AwgnMod::Qam: {
-        if (order < 4) {
+    const Result<BerSerResult> r = ber_awgn_ex(ebno_db, mx, order, false);
+    if (!r.is_ok()) return r.error();
+    return r->ber;
+}
+
+namespace {
+
+f64 pawula_f(f64 psi, f64 es) noexcept {
+    constexpr i32 kSteps = 256;
+    const f64 a = -kPi * 0.5;
+    const f64 b = kPi * 0.5;
+    const f64 h = (b - a) / as<f64>(kSteps);
+    const f64 cp = keel::cos(psi);
+    const f64 sp = keel::sin(psi);
+    f64 sum = 0.0;
+    for (i32 i = 0; i <= kSteps; ++i) {
+        const f64 t = a + as<f64>(i) * h;
+        const f64 w = (i == 0 || i == kSteps) ? 0.5 : 1.0;
+        const f64 denom = 1.0 - cp * keel::cos(t);
+        sum += w * keel::exp(-es * denom) / denom;
+    }
+    return -(sp / (4.0 * kPi)) * sum * h;
+}
+
+f64 craig_psk_ser(i32 order, f64 es) noexcept {
+    constexpr i32 kSteps = 256;
+    const f64 upper = (as<f64>(order - 1) * kPi) / as<f64>(order);
+    const f64 h = upper / as<f64>(kSteps);
+    const f64 sp2 = keel::sin(kPi / as<f64>(order));
+    const f64 k_num = es * sp2 * sp2;
+    f64 sum = 0.0;
+    for (i32 i = 0; i < kSteps; ++i) {
+        const f64 theta = (as<f64>(i) + 0.5) * h;
+        const f64 st = keel::sin(theta);
+        sum += keel::exp(-k_num / (st * st));
+    }
+    return (sum * h) / kPi;
+}
+
+f64 cho_yoon_pam_gray_ber(i32 m_levels, i32 bits, f64 scale) noexcept {
+    const f64 mf = as<f64>(m_levels);
+    f64 pb = 0.0;
+    for (i32 j = 1; j <= bits; ++j) {
+        const f64 p2 = as<f64>(1LL << as<u32>(j - 1));
+        const i32 lim = as<i32>(keel::floor((1.0 - 1.0 / (p2 * 2.0)) * mf));
+        f64 pj = 0.0;
+        for (i32 i = 0; i < lim; ++i) {
+            const f64 r = as<f64>(i) * p2 / mf;
+            const i32 fl1 = as<i32>(keel::floor(r));
+            const f64 sign = ((fl1 & 1) != 0) ? -1.0 : 1.0;
+            const f64 weight = p2 - keel::floor(r + 0.5);
+            pj += sign * weight * keel::erfc(as<f64>(2 * i + 1) * scale);
+        }
+        pb += pj / mf;
+    }
+    return pb / as<f64>(bits);
+}
+
+} // namespace
+
+Result<BerSerResult> ber_awgn_ex(f64 ebno_db, AwgnModEx mod, i32 order, bool diff_or_noncoh,
+                                 f64 mod_index, i32 k_min) noexcept {
+    if (is_nan(ebno_db)) return ErrorCode::InvalidArgument;
+    if (order < 2 || !keel::is_power_of_two(as<u64>(order))) return ErrorCode::InvalidArgument;
+    const f64 g = keel::pow(10.0, ebno_db / 10.0);
+    const i32 k_int = as<i32>(keel::round_i64(keel::log2(as<f64>(order))));
+    const f64 k = as<f64>(k_int);
+
+    switch (mod) {
+    case AwgnModEx::Psk: {
+        if (order == 2) {
+            const f64 p = qfunc(keel::sqrt(2.0 * g));
+            const f64 b = diff_or_noncoh ? (2.0 * p * (1.0 - p)) : p;
+            return BerSerResult{b, b};
+        }
+        if (order == 4) {
+            const f64 p = qfunc(keel::sqrt(2.0 * g));
+            if (!diff_or_noncoh) return BerSerResult{p, 2.0 * p - p * p};
+            const f64 pc = 1.0 - 2.0 * p * (1.0 - p);
+            return BerSerResult{2.0 * p * (1.0 - p), 1.0 - pc * pc};
+        }
+        const f64 ser = craig_psk_ser(order, k * g);
+        const f64 ber = (diff_or_noncoh ? 2.0 : 1.0) * (ser / k);
+        return BerSerResult{ber, ser};
+    }
+    case AwgnModEx::Oqpsk: {
+        if (order != 4) return ErrorCode::InvalidArgument;
+        const f64 p = qfunc(keel::sqrt(2.0 * g));
+        if (!diff_or_noncoh) return BerSerResult{p, 2.0 * p - p * p};
+        const f64 pc = 1.0 - 2.0 * p * (1.0 - p);
+        return BerSerResult{2.0 * p * (1.0 - p), 1.0 - pc * pc};
+    }
+    case AwgnModEx::Msk: {
+        const f64 p = qfunc(keel::sqrt(2.0 * g));
+        const f64 b = diff_or_noncoh ? (2.0 * p * (1.0 - p)) : p;
+        return BerSerResult{b, b};
+    }
+    case AwgnModEx::Qam: {
+        if (order < 4) return ErrorCode::InvalidArgument;
+        const f64 md = as<f64>(order);
+        if ((k_int % 2) == 0) {
+            const i32 kb = k_int / 2;
+            const i32 rt = 1 << as<u32>(kb);
+            const f64 psqrt = 2.0 * (1.0 - 1.0 / as<f64>(rt)) *
+                              qfunc(keel::sqrt(3.0 * k * g / (md - 1.0)));
+            const f64 ser = 1.0 - (1.0 - psqrt) * (1.0 - psqrt);
+            const f64 scale = keel::sqrt(3.0 * k * g / (2.0 * (md - 1.0)));
+            const f64 ber = cho_yoon_pam_gray_ber(rt, kb, scale);
+            return BerSerResult{ber, ser};
+        }
+        const i32 ki = (k_int + 1) / 2;
+        const i32 kq = (k_int - 1) / 2;
+        const f64 mi = as<f64>(1LL << as<u32>(ki));
+        const f64 mq = as<f64>(1LL << as<u32>(kq));
+        const f64 s = qfunc(keel::sqrt(6.0 * k * g / (mi * mi + mq * mq - 2.0)));
+        const f64 pi = 2.0 * (1.0 - 1.0 / mi) * s;
+        const f64 pq = 2.0 * (1.0 - 1.0 / mq) * s;
+        const f64 ser = 1.0 - (1.0 - pi) * (1.0 - pq);
+        return BerSerResult{ser / k, ser};
+    }
+    case AwgnModEx::Pam: {
+        const f64 md = as<f64>(order);
+        const f64 ser = 2.0 * (1.0 - 1.0 / md) * qfunc(keel::sqrt(6.0 * k * g / (md * md - 1.0)));
+        const f64 scale = keel::sqrt(3.0 * k * g / (md * md - 1.0));
+        const f64 ber = cho_yoon_pam_gray_ber(order, k_int, scale);
+        return BerSerResult{ber, ser};
+    }
+    case AwgnModEx::Dpsk: {
+        if (order == 2) {
+            const f64 b = 0.5 * keel::exp(-g);
+            return BerSerResult{b, b};
+        }
+        if (order == 4) {
+            const f64 es = 2.0 * g;
+            const f64 ber = pawula_f(1.25 * kPi, es) - pawula_f(0.25 * kPi, es);
+            const f64 ser = -2.0 * pawula_f(0.25 * kPi, es);
+            return BerSerResult{ber, ser};
+        }
+        const f64 ser = -2.0 * pawula_f(kPi / as<f64>(order), k * g);
+        return BerSerResult{ser / k, ser};
+    }
+    case AwgnModEx::Fsk: {
+        const f64 mf = as<f64>(order);
+        if (diff_or_noncoh) {
+            f64 ser = 0.0;
+            f64 comb = 1.0;
+            for (i32 n = 1; n < order; ++n) {
+                comb = comb * as<f64>(order - n) / as<f64>(n);
+                const f64 sign = ((n & 1) != 0) ? 1.0 : -1.0;
+                const f64 nf = as<f64>(n);
+                ser += sign * (comb / (nf + 1.0)) * keel::exp(-(nf * k * g) / (nf + 1.0));
+            }
+            return BerSerResult{(mf / (2.0 * (mf - 1.0))) * ser, ser};
+        }
+        if (order == 2) {
+            const f64 b = qfunc(keel::sqrt(g));
+            return BerSerResult{b, b};
+        }
+        constexpr i32 kSteps = 512;
+        const f64 mu = keel::sqrt(2.0 * k * g);
+        const f64 a = -12.0;
+        const f64 h = 24.0 / as<f64>(kSteps);
+        f64 sum = 0.0;
+        for (i32 i = 0; i <= kSteps; ++i) {
+            const f64 t = a + as<f64>(i) * h;
+            const f64 w = (i == 0 || i == kSteps) ? 0.5 : 1.0;
+            const f64 qy = qfunc(mu + t);
+            const f64 p = 1.0 - keel::pow(1.0 - qy, order - 1);
+            sum += w * p * keel::exp(-0.5 * t * t);
+        }
+        const f64 ser = (sum * h) * kInvSqrt2Pi;
+        return BerSerResult{(mf / (2.0 * (mf - 1.0))) * ser, ser};
+    }
+    case AwgnModEx::Cpfsk: {
+        if (!is_finite(mod_index) || !(mod_index > 0.0) || k_min < 1) {
             return ErrorCode::InvalidArgument;
         }
-        const f64 k = keel::log2(md);
-        const f64 rt = keel::sqrt(md);
-        const f64 base = keel::erfc(keel::sqrt(3.0 * k * ebno / (2.0 * (md - 1.0))));
-        return 2.0 * (1.0 - 1.0 / rt) * base / k;
+        f64 d2_min = 1e30;
+        for (i32 d = 1; d < order; ++d) {
+            const f64 ang = kTau * as<f64>(d) * mod_index;
+            const f64 d2 = 1.0 - keel::sin(ang) / ang;
+            if (d2 < d2_min) d2_min = d2;
+        }
+        const f64 ser = keel::min(1.0, as<f64>(k_min) * qfunc(keel::sqrt(2.0 * k * d2_min * g)));
+        return BerSerResult{ser / k, ser};
     }
-    case AwgnMod::Pam: {
-        const f64 k = keel::log2(md);
-        const f64 base = keel::erfc(keel::sqrt(3.0 * k * ebno / (md * md - 1.0)));
-        return (md - 1.0) / (md * k) * base;
-    }
-    case AwgnMod::Fsk:
-        return 0.5 * keel::erfc(keel::sqrt(0.5 * ebno));
-    case AwgnMod::Dpsk:
-        return 0.5 * keel::exp(-ebno);
     }
     return ErrorCode::InvalidArgument;
+}
+
+Error ber_awgn_ex_array(ArrayRef<f64> ebno_db, AwgnModEx mod, i32 order, bool diff_or_noncoh,
+                        f64 mod_index, i32 k_min, MutArrayRef<f64> out_ber,
+                        MutArrayRef<f64> out_ser) noexcept {
+    if (out_ber.size() < ebno_db.size()) return ErrorCode::InvalidArgument;
+    if (!out_ser.empty() && out_ser.size() < ebno_db.size()) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < ebno_db.size(); ++i) {
+        const Result<BerSerResult> r = ber_awgn_ex(ebno_db[i], mod, order, diff_or_noncoh, mod_index, k_min);
+        if (!r.is_ok()) return r.error();
+        out_ber[i] = r->ber;
+        if (!out_ser.empty()) out_ser[i] = r->ser;
+    }
+    return Error::ok();
+}
+
+Error convert_snr_ex_array(ArrayRef<f64> snr_in, SnrModeEx in_mode, SnrModeEx out_mode,
+                           f64 bits_per_symbol, f64 coding_rate, f64 sps, f64 n_fft,
+                           f64 n_act, bool is_real_sig, MutArrayRef<f64> out) noexcept {
+    if (out.size() < snr_in.size()) return ErrorCode::InvalidArgument;
+    if (!is_finite(bits_per_symbol) || !(bits_per_symbol > 0.0) ||
+        !is_finite(coding_rate) || !(coding_rate > 0.0) || coding_rate > 1.0 ||
+        !is_finite(sps) || !(sps > 0.0) || !is_finite(n_fft) || n_fft < 1.0 ||
+        !is_finite(n_act) || n_act < 1.0 || n_act > n_fft) {
+        return ErrorCode::InvalidArgument;
+    }
+    auto mode_offset = [&](SnrModeEx m) noexcept -> f64 {
+        switch (m) {
+        case SnrModeEx::EbNo:  return 10.0 * keel::log10(bits_per_symbol * coding_rate);
+        case SnrModeEx::EsNo:  return 0.0;
+        case SnrModeEx::Snr:   return 10.0 * keel::log10(is_real_sig ? (0.5 * sps) : sps);
+        case SnrModeEx::SnrSc: return 10.0 * keel::log10(n_act / n_fft);
+        }
+        return 0.0;
+    };
+    const f64 shift = mode_offset(in_mode) - mode_offset(out_mode);
+    for (usize i = 0u; i < snr_in.size(); ++i) out[i] = snr_in[i] + shift;
+    return Error::ok();
+}
+
+Result<f64> wgn_noise_sigma_ex(f64 p_val, f64 imp, bool is_dbm, bool is_linear,
+                               bool is_complex) noexcept {
+    if (!is_finite(p_val) || !is_finite(imp) || !(imp > 0.0)) return ErrorCode::InvalidArgument;
+    if (is_linear && p_val < 0.0) return ErrorCode::OutOfRange;
+    const f64 power_lin = is_linear ? p_val : db_to_linear_power(p_val, is_dbm);
+    return keel::sqrt(power_lin * imp * (is_complex ? 0.5 : 1.0));
+}
+
+Error apply_bsc_ex(ArrayRef<f64> x, ArrayRef<f64> uniforms, f64 p, MutArrayRef<f64> out_data,
+                   MutArrayRef<f64> out_err) noexcept {
+    if (!is_finite(p) || p < 0.0 || p > 1.0 || uniforms.size() < x.size() ||
+        out_data.size() < x.size() || (!out_err.empty() && out_err.size() < x.size())) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0u; i < x.size(); ++i) {
+        if (x[i] != 0.0 && x[i] != 1.0) return ErrorCode::InvalidArgument;
+        const bool flip = (p >= 1.0) ? true : ((p <= 0.0) ? false : (uniforms[i] < p));
+        out_data[i] = flip ? (1.0 - x[i]) : x[i];
+        if (!out_err.empty()) out_err[i] = flip ? 1.0 : 0.0;
+    }
+    return Error::ok();
 }
 
 Result<f64> noise_bw(ArrayRef<f64> b, ArrayRef<f64> a, i32 n_samp, f64 fs) noexcept {

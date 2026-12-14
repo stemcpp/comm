@@ -192,11 +192,17 @@ Result<BlockCodeMatrices> hammgen(i32 m, u64 prim_mask, Allocator* alloc) {
     const u64 top_bit = 1ULL << m;
     u64 r = 1ULL;
     for (usize i = 0; i < n; ++i) {
+        if (r == 0ULL || (i > 0u && r == 1ULL)) {
+            return ErrorCode::InvalidArgument;
+        }
         for (usize j = 0; j < mu; ++j) {
             out.h[i * mu + j] = as<u8>((r >> j) & 1ULL);
         }
         r <<= 1;
         if ((r & top_bit) != 0ULL) r ^= pmask;
+    }
+    if (r != 1ULL) {
+        return ErrorCode::InvalidArgument;
     }
 
     KEEL_TRY(gen2par(MatRef<u8>(out.h.as_ref(), mu, n), MutMatRef<u8>(out.g.as_mut_ref(), k, n)));
@@ -320,6 +326,69 @@ Result<CyclPolyResult> cyclpoly(i32 n, i32 k, CyclPolyMode mode, Allocator* allo
         const usize src_off = entries[r].row_idx * plen;
         for (usize c = 0; c < plen; ++c) {
             out.polys[c * num_found + r] = flat_rows[src_off + c];
+        }
+    }
+    out.num_polys = num_found;
+    return out;
+}
+
+Result<CyclPolyResult> cyclpoly_weight(i32 n, i32 k, i32 target_weight, Allocator* alloc) {
+    if (n < 1 || k < 1 || k > n || target_weight < 1) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32 m = n - k;
+    if (m > 25) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize plen = as<usize>(m) + 1u;
+    CyclPolyResult out{Array<u8>(alloc), 0u, plen};
+    if (m == 0) {
+        if (target_weight == 1) {
+            out.polys.push_back(1u);
+            out.num_polys = 1u;
+        }
+        return out;
+    }
+    if (m == 1) {
+        if (target_weight == 2) {
+            out.polys.push_back(1u);
+            out.polys.push_back(1u);
+            out.num_polys = 1u;
+        }
+        return out;
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<u8> pp(as<usize>(n) + 1u, 0u, scratch.allocator());
+    pp[0] = 1u;
+    pp[as<usize>(n)] = 1u;
+    const u64 nn = (1ULL << (m - 1)) - 1ULL;
+    Array<u8> cand(plen, 0u, scratch.allocator());
+    Array<u8> flat_rows(scratch.allocator());
+    usize num_found = 0u;
+
+    for (u64 i = 0ULL; i <= nn; ++i) {
+        cand[0] = 1u;
+        cand[as<usize>(m)] = 1u;
+        i32 w = 2;
+        for (i32 p = 0; p < m - 1; ++p) {
+            const u8 bit = as<u8>((i >> (m - 2 - p)) & 1ULL);
+            cand[as<usize>(1 + p)] = bit;
+            w += as<i32>(bit);
+        }
+        if (w == target_weight) {
+            const Array<u8> rem = poly_mod(pp.as_ref(), cand.as_ref(), scratch.allocator());
+            if (poly_deg(rem.as_ref()) < 0) {
+                for (usize c = 0u; c < plen; ++c) flat_rows.push_back(cand[c]);
+                ++num_found;
+            }
+        }
+    }
+    if (num_found == 0u) return out;
+    out.polys = Array<u8>(num_found * plen, 0u, alloc);
+    for (usize r = 0u; r < num_found; ++r) {
+        for (usize c = 0u; c < plen; ++c) {
+            out.polys[c * num_found + r] = flat_rows[r * plen + c];
         }
     }
     out.num_polys = num_found;
@@ -477,6 +546,12 @@ Error block_encode(MatRef<u8> msg_words, MatRef<u8> g, MutMatRef<u8> code_words)
 
 Error block_decode(MatRef<u8> code_words, MatRef<u8> g, MatRef<u8> h, MutMatRef<u8> msg_words,
                    MutArrayRef<i32> err_counts, Allocator* alloc) {
+    return block_decode_ex(code_words, g, h, msg_words, err_counts, MutMatRef<u8>{}, alloc);
+}
+
+Error block_decode_ex(MatRef<u8> code_words, MatRef<u8> g, MatRef<u8> h, MutMatRef<u8> msg_words,
+                      MutArrayRef<i32> err_counts, MutMatRef<u8> corrected_code,
+                      Allocator* alloc) {
     if (g.empty() || h.empty() || code_words.empty()) {
         return ErrorCode::InvalidArgument;
     }
@@ -488,6 +563,10 @@ Error block_decode(MatRef<u8> code_words, MatRef<u8> g, MatRef<u8> h, MutMatRef<
         return ErrorCode::InvalidArgument;
     }
     if (!err_counts.empty() && err_counts.size() < num_words) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!corrected_code.empty() &&
+        (corrected_code.rows() != num_words || corrected_code.cols() != n)) {
         return ErrorCode::InvalidArgument;
     }
     const usize nk = n - k;
@@ -503,6 +582,7 @@ Error block_decode(MatRef<u8> code_words, MatRef<u8> g, MatRef<u8> h, MutMatRef<
     const u8* h_ptr = h.data();
     const u8* c_ptr = code_words.data();
     u8* m_ptr = msg_words.data();
+    u8* cc_ptr = corrected_code.data();
 
     bool first_k = true;
     bool last_k = true;
@@ -535,6 +615,12 @@ Error block_decode(MatRef<u8> code_words, MatRef<u8> g, MatRef<u8> h, MutMatRef<
             const u8 leader_bit = table[(msg_off + p) * num_synd + synd];
             m_ptr[p * num_words + w] =
                 (c_ptr[(msg_off + p) * num_words + w] & 1u) ^ leader_bit;
+        }
+        if (!corrected_code.empty()) {
+            for (usize p = 0; p < n; ++p) {
+                cc_ptr[p * num_words + w] =
+                    (c_ptr[p * num_words + w] & 1u) ^ table[p * num_synd + synd];
+            }
         }
         if (!err_counts.empty()) {
             i32 cnt = 0;

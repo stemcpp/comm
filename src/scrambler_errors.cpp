@@ -163,6 +163,12 @@ Error bi2de_2d(MatRef<f64> digits, i32 base, bool msb_first, MutArrayRef<f64> ou
     if (out.size() < rows) return ErrorCode::InvalidArgument;
     const f64* src = digits.data();
     const f64 base_f = as<f64>(base);
+    for (usize i = 0u; i < rows * cols; ++i) {
+        const f64 d = src[i];
+        if (!keel::is_finite(d) || !keel::is_integer(d) || d < 0.0 || d >= base_f) {
+            return ErrorCode::OutOfRange;
+        }
+    }
     const u64 base_u = as<u64>(base);
     for (usize r = 0u; r < rows; ++r) {
         u64 v_u = 0u;
@@ -253,6 +259,85 @@ Error vec2mat_rowmajor(ArrayRef<f64> v, usize cols, f64 pad_val, MutMatRef<f64> 
     return Error::ok();
 }
 
+Error int_to_bit_2d(MatRef<f64> ints, i32 n_bits, bool msb_first, MutMatRef<f64> out) noexcept {
+    if (n_bits <= 0 || n_bits > 64) return ErrorCode::InvalidArgument;
+    const usize un = as<usize>(n_bits);
+    const usize h = ints.rows();
+    const usize w = ints.cols();
+    if (out.rows() != h * un || out.cols() != w) return ErrorCode::InvalidArgument;
+    const f64* src = ints.data();
+    f64* dst = out.data();
+    const usize oh = h * un;
+    for (usize c = 0u; c < w; ++c) {
+        for (usize r = 0u; r < h; ++r) {
+            const f64 fv = src[c * h + r];
+            const u64 v = (fv < 0.0) ? as<u64>(as<i64>(keel::round(fv)))
+                                     : as<u64>(keel::round(fv));
+            for (usize b = 0u; b < un; ++b) {
+                const u32 bit_pos = as<u32>(msb_first ? (un - 1u - b) : b);
+                dst[c * oh + r * un + b] = as<f64>((v >> bit_pos) & 1ULL);
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error bit_to_int_2d(MatRef<f64> bits, i32 n_bits, bool msb_first, bool is_signed,
+                    MutMatRef<f64> out) noexcept {
+    if (n_bits <= 0 || n_bits > 64) return ErrorCode::InvalidArgument;
+    const usize un = as<usize>(n_bits);
+    const usize h = bits.rows();
+    const usize w = bits.cols();
+    if ((h % un) != 0u) return ErrorCode::InvalidArgument;
+    const usize oh = h / un;
+    if (out.rows() != oh || out.cols() != w) return ErrorCode::InvalidArgument;
+    const f64* src = bits.data();
+    f64* dst = out.data();
+    const u64 sign_bit = (n_bits < 64) ? (1ULL << as<u32>(n_bits - 1)) : (1ULL << 63);
+    const u64 sign_ext = (n_bits < 64) ? (~0ULL << as<u32>(n_bits)) : 0ULL;
+    for (usize c = 0u; c < w; ++c) {
+        for (usize r = 0u; r < oh; ++r) {
+            u64 v = 0ULL;
+            for (usize b = 0u; b < un; ++b) {
+                const usize src_row = r * un + (msb_first ? b : (un - 1u - b));
+                const f64 bit = src[c * h + src_row];
+                if (bit != 0.0 && bit != 1.0) return ErrorCode::InvalidArgument;
+                v = (v << 1u) | (bit != 0.0 ? 1ULL : 0ULL);
+            }
+            if (is_signed && ((v & sign_bit) != 0ULL)) {
+                v |= sign_ext;
+                dst[c * oh + r] = as<f64>(as<i64>(v));
+            } else {
+                dst[c * oh + r] = as<f64>(v);
+            }
+        }
+    }
+    return Error::ok();
+}
+
+bool validate_nonneg_integers(ArrayRef<f64> v) noexcept {
+    for (usize i = 0u; i < v.size(); ++i) {
+        const f64 x = v[i];
+        if (!keel::is_finite(x) || !keel::is_integer(x) || x < 0.0) return false;
+    }
+    return true;
+}
+
+Error vec2mat_rowmajor_complex(ArrayRef<c64> v, usize cols, c64 pad_val, MutMatRef<c64> out) noexcept {
+    if (cols == 0u) return ErrorCode::InvalidArgument;
+    const usize len = v.size();
+    const usize rows = (len + cols - 1u) / cols;
+    if (out.rows() != rows || out.cols() != cols) return ErrorCode::InvalidArgument;
+    c64* dst = out.data();
+    for (usize r = 0u; r < rows; ++r) {
+        for (usize c = 0u; c < cols; ++c) {
+            const usize lin = r * cols + c;
+            dst[r + c * rows] = (lin < len) ? v[lin] : pad_val;
+        }
+    }
+    return Error::ok();
+}
+
 Result<ErrorStats> bit_error_rate_f64(ArrayRef<f64> a, ArrayRef<f64> b,
                                       i32 bits_per_symbol) noexcept {
     if (a.size() != b.size() || bits_per_symbol > 64) return ErrorCode::InvalidArgument;
@@ -316,6 +401,208 @@ Error sym_error_rate_rows(MatRef<f64> a, MatRef<f64> b, MutArrayRef<f64> counts,
         }
         counts[i] = as<f64>(cnt);
         ratios[i] = (c > 0u) ? (as<f64>(cnt) / as<f64>(c)) : 0.0;
+    }
+    return Error::ok();
+}
+
+namespace {
+
+bool checkErrBroadcastDims(usize ar, usize ac, usize br, usize bc, usize& out_r, usize& out_c) noexcept {
+    if (ar == br && ac == bc) {
+        out_r = ar;
+        out_c = ac;
+        return true;
+    }
+    if ((ar == 1u && ac == bc && br > 1u) || (br == 1u && bc == ac && ar > 1u) ||
+        (ac == 1u && ar == br && bc > 1u) || (bc == 1u && br == ar && ac > 1u)) {
+        out_r = keel::max(ar, br);
+        out_c = keel::max(ac, bc);
+        return true;
+    }
+    return false;
+}
+
+f64 readBroadcast(MatRef<f64> m, usize r, usize c) noexcept {
+    const usize mr = (m.rows() == 1u) ? 0u : r;
+    const usize mc = (m.cols() == 1u) ? 0u : c;
+    return m.data()[mc * m.rows() + mr];
+}
+
+void writeErrSummary(ErrCmpMode mode, usize out_r, usize out_c, f64 denom_scale,
+                     MatRef<f64> diff_mat, MutArrayRef<f64> counts,
+                     MutArrayRef<f64> ratios) noexcept {
+    const f64* d = diff_mat.data();
+    if (mode == ErrCmpMode::Overall) {
+        f64 sum = 0.0;
+        for (usize i = 0u; i < out_r * out_c; ++i) sum += d[i];
+        const f64 denom = as<f64>(out_r * out_c) * denom_scale;
+        counts[0] = sum;
+        ratios[0] = (denom > 0.0) ? (sum / denom) : 0.0;
+        return;
+    }
+    if (mode == ErrCmpMode::RowWise) {
+        const f64 denom = as<f64>(out_c) * denom_scale;
+        for (usize r = 0u; r < out_r; ++r) {
+            f64 sum = 0.0;
+            for (usize c = 0u; c < out_c; ++c) sum += d[c * out_r + r];
+            counts[r] = sum;
+            ratios[r] = (denom > 0.0) ? (sum / denom) : 0.0;
+        }
+        return;
+    }
+    const f64 denom = as<f64>(out_r) * denom_scale;
+    for (usize c = 0u; c < out_c; ++c) {
+        f64 sum = 0.0;
+        for (usize r = 0u; r < out_r; ++r) sum += d[c * out_r + r];
+        counts[c] = sum;
+        ratios[c] = (denom > 0.0) ? (sum / denom) : 0.0;
+    }
+}
+
+} // namespace
+
+Error bit_error_rate_2d(MatRef<f64> a, MatRef<f64> b, i32 bits_per_symbol, ErrCmpMode mode,
+                        MutArrayRef<f64> counts, MutArrayRef<f64> ratios, MutMatRef<f64> loc) noexcept {
+    if (bits_per_symbol > 64) return ErrorCode::InvalidArgument;
+    usize out_r = 0u, out_c = 0u;
+    if (!checkErrBroadcastDims(a.rows(), a.cols(), b.rows(), b.cols(), out_r, out_c)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize out_n = (mode == ErrCmpMode::Overall) ? 1u : (mode == ErrCmpMode::RowWise ? out_r : out_c);
+    if (counts.size() < out_n || ratios.size() < out_n) return ErrorCode::InvalidArgument;
+    if (!loc.empty() && (loc.rows() != out_r || loc.cols() != out_c)) return ErrorCode::InvalidArgument;
+
+    u64 mx = 0u;
+    for (usize i = 0u; i < a.size(); ++i) {
+        const f64 v = a.data()[i];
+        if (!keel::is_finite(v) || !keel::is_integer(v) || v < 0.0) return ErrorCode::OutOfRange;
+        mx = keel::max(mx, as<u64>(v));
+    }
+    for (usize i = 0u; i < b.size(); ++i) {
+        const f64 v = b.data()[i];
+        if (!keel::is_finite(v) || !keel::is_integer(v) || v < 0.0) return ErrorCode::OutOfRange;
+        mx = keel::max(mx, as<u64>(v));
+    }
+    i32 min_k = 1;
+    while (min_k < 64 && (u64{1} << as<u32>(min_k)) <= mx) ++min_k;
+    if (bits_per_symbol > 0 && bits_per_symbol < min_k) return ErrorCode::OutOfRange;
+    const i32 k_bits = (bits_per_symbol > 0) ? bits_per_symbol : min_k;
+
+    const bool has_loc = !loc.empty();
+    if (out_r == 0u || out_c == 0u) {
+        for (usize i = 0u; i < out_n; ++i) { counts[i] = 0.0; ratios[i] = 0.0; }
+        return Error::ok();
+    }
+
+    if (has_loc) {
+        for (usize c = 0u; c < out_c; ++c) {
+            for (usize r = 0u; r < out_r; ++r) {
+                const u64 av = as<u64>(readBroadcast(a, r, c));
+                const u64 bv = as<u64>(readBroadcast(b, r, c));
+                loc.data()[c * out_r + r] = as<f64>(popcount64(av ^ bv));
+            }
+        }
+        writeErrSummary(mode, out_r, out_c, as<f64>(k_bits), loc.as_ref(), counts, ratios);
+        return Error::ok();
+    }
+
+    if (mode == ErrCmpMode::Overall) {
+        u64 total = 0u;
+        for (usize c = 0u; c < out_c; ++c) {
+            for (usize r = 0u; r < out_r; ++r) {
+                const u64 av = as<u64>(readBroadcast(a, r, c));
+                const u64 bv = as<u64>(readBroadcast(b, r, c));
+                total += popcount64(av ^ bv);
+            }
+        }
+        const f64 denom = as<f64>(out_r * out_c) * as<f64>(k_bits);
+        counts[0] = as<f64>(total);
+        ratios[0] = (denom > 0.0) ? (as<f64>(total) / denom) : 0.0;
+    } else if (mode == ErrCmpMode::RowWise) {
+        const f64 denom = as<f64>(out_c) * as<f64>(k_bits);
+        for (usize r = 0u; r < out_r; ++r) {
+            u64 total = 0u;
+            for (usize c = 0u; c < out_c; ++c) {
+                const u64 av = as<u64>(readBroadcast(a, r, c));
+                const u64 bv = as<u64>(readBroadcast(b, r, c));
+                total += popcount64(av ^ bv);
+            }
+            counts[r] = as<f64>(total);
+            ratios[r] = (denom > 0.0) ? (as<f64>(total) / denom) : 0.0;
+        }
+    } else {
+        const f64 denom = as<f64>(out_r) * as<f64>(k_bits);
+        for (usize c = 0u; c < out_c; ++c) {
+            u64 total = 0u;
+            for (usize r = 0u; r < out_r; ++r) {
+                const u64 av = as<u64>(readBroadcast(a, r, c));
+                const u64 bv = as<u64>(readBroadcast(b, r, c));
+                total += popcount64(av ^ bv);
+            }
+            counts[c] = as<f64>(total);
+            ratios[c] = (denom > 0.0) ? (as<f64>(total) / denom) : 0.0;
+        }
+    }
+    return Error::ok();
+}
+
+Error sym_error_rate_2d(MatRef<f64> a, MatRef<f64> b, ErrCmpMode mode,
+                        MutArrayRef<f64> counts, MutArrayRef<f64> ratios, MutMatRef<f64> loc) noexcept {
+    usize out_r = 0u, out_c = 0u;
+    if (!checkErrBroadcastDims(a.rows(), a.cols(), b.rows(), b.cols(), out_r, out_c)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize out_n = (mode == ErrCmpMode::Overall) ? 1u : (mode == ErrCmpMode::RowWise ? out_r : out_c);
+    if (counts.size() < out_n || ratios.size() < out_n) return ErrorCode::InvalidArgument;
+    if (!loc.empty() && (loc.rows() != out_r || loc.cols() != out_c)) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < a.size(); ++i) if (keel::is_nan(a.data()[i])) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < b.size(); ++i) if (keel::is_nan(b.data()[i])) return ErrorCode::InvalidArgument;
+
+    if (out_r == 0u || out_c == 0u) {
+        for (usize i = 0u; i < out_n; ++i) { counts[i] = 0.0; ratios[i] = 0.0; }
+        return Error::ok();
+    }
+
+    if (!loc.empty()) {
+        for (usize c = 0u; c < out_c; ++c) {
+            for (usize r = 0u; r < out_r; ++r) {
+                loc.data()[c * out_r + r] = (readBroadcast(a, r, c) != readBroadcast(b, r, c)) ? 1.0 : 0.0;
+            }
+        }
+        writeErrSummary(mode, out_r, out_c, 1.0, loc.as_ref(), counts, ratios);
+        return Error::ok();
+    }
+
+    if (mode == ErrCmpMode::Overall) {
+        u64 total = 0u;
+        for (usize c = 0u; c < out_c; ++c) {
+            for (usize r = 0u; r < out_r; ++r) {
+                if (readBroadcast(a, r, c) != readBroadcast(b, r, c)) ++total;
+            }
+        }
+        const f64 denom = as<f64>(out_r * out_c);
+        counts[0] = as<f64>(total);
+        ratios[0] = (denom > 0.0) ? (as<f64>(total) / denom) : 0.0;
+    } else if (mode == ErrCmpMode::RowWise) {
+        const f64 denom = as<f64>(out_c);
+        for (usize r = 0u; r < out_r; ++r) {
+            u64 total = 0u;
+            for (usize c = 0u; c < out_c; ++c) {
+                if (readBroadcast(a, r, c) != readBroadcast(b, r, c)) ++total;
+            }
+            counts[r] = as<f64>(total);
+            ratios[r] = (denom > 0.0) ? (as<f64>(total) / denom) : 0.0;
+        }
+    } else {
+        const f64 denom = as<f64>(out_r);
+        for (usize c = 0u; c < out_c; ++c) {
+            u64 total = 0u;
+            for (usize r = 0u; r < out_r; ++r) {
+                if (readBroadcast(a, r, c) != readBroadcast(b, r, c)) ++total;
+            }
+            counts[c] = as<f64>(total);
+            ratios[c] = (denom > 0.0) ? (as<f64>(total) / denom) : 0.0;
+        }
     }
     return Error::ok();
 }

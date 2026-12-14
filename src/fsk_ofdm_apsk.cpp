@@ -2,6 +2,7 @@
 
 #include "keel/arena.h"
 #include "keel/array.h"
+#include "keel/bits.h"
 #include "keel/fft.h"
 #include "keel/math.h"
 #include "stem/signal.h"
@@ -29,7 +30,8 @@ inline i32 fsk_idx_to_sym(i32 k, SymbolOrder mapping) noexcept {
 Error fsk_mod(ArrayRef<i32> symbols, i32 order, f64 freq_sep, i32 nsamp, f64 fs,
               bool continuous_phase, SymbolOrder mapping, MutArrayRef<c64> out) noexcept {
     if (order < 2 || !keel::is_finite(freq_sep) || !(freq_sep > 0.0) || nsamp <= 0 ||
-        !keel::is_finite(fs) || !(fs > 0.0)) {
+        !keel::is_finite(fs) || !(fs > 0.0) ||
+        as<f64>(order - 1) * freq_sep > fs + 1e-12 * fs) {
         return ErrorCode::InvalidArgument;
     }
     const usize ns = as<usize>(nsamp);
@@ -61,7 +63,8 @@ Error fsk_mod(ArrayRef<i32> symbols, i32 order, f64 freq_sep, i32 nsamp, f64 fs,
 Error fsk_demod(ArrayRef<c64> samples, i32 order, f64 freq_sep, i32 nsamp, f64 fs,
                 SymbolOrder mapping, MutArrayRef<i32> out, Allocator* alloc) {
     if (order < 2 || !keel::is_finite(freq_sep) || !(freq_sep > 0.0) || nsamp <= 0 ||
-        !keel::is_finite(fs) || !(fs > 0.0)) {
+        !keel::is_finite(fs) || !(fs > 0.0) ||
+        as<f64>(order - 1) * freq_sep > fs + 1e-12 * fs) {
         return ErrorCode::InvalidArgument;
     }
     const usize ns = as<usize>(nsamp);
@@ -668,6 +671,497 @@ Error apsk_gray_mapping(ArrayRef<usize> ring_sizes, MutArrayRef<i32> out) noexce
         cum += mr;
     }
     return Error::ok();
+}
+
+Error fsk_mod_2d(MatRef<i32> syms, i32 order, f64 freq_sep, i32 nsamp, f64 fs,
+                 bool continuous_phase, SymbolOrder mapping, MutMatRef<c64> out) noexcept {
+    if (nsamp <= 0) return ErrorCode::InvalidArgument;
+    const usize rows = syms.rows();
+    const usize cols = syms.cols();
+    const usize ns = as<usize>(nsamp);
+    const usize out_rows = rows * ns;
+    if (out.rows() != out_rows || out.cols() != cols) return ErrorCode::InvalidArgument;
+    const i32* src = syms.data();
+    c64* dst = out.data();
+    for (usize c = 0u; c < cols; ++c) {
+        KEEL_TRY(fsk_mod(ArrayRef<i32>(src + c * rows, rows), order, freq_sep, nsamp, fs,
+                         continuous_phase, mapping, MutArrayRef<c64>(dst + c * out_rows, out_rows)));
+    }
+    return Error::ok();
+}
+
+Error fsk_demod_2d(MatRef<c64> samples, i32 order, f64 freq_sep, i32 nsamp, f64 fs,
+                   SymbolOrder mapping, MutMatRef<i32> out, Allocator* alloc) {
+    if (nsamp <= 0) return ErrorCode::InvalidArgument;
+    const usize rows = samples.rows();
+    const usize cols = samples.cols();
+    const usize ns = as<usize>(nsamp);
+    if ((rows % ns) != 0u) return ErrorCode::InvalidArgument;
+    const usize out_rows = rows / ns;
+    if (out.rows() != out_rows || out.cols() != cols) return ErrorCode::InvalidArgument;
+    const c64* src = samples.data();
+    i32* dst = out.data();
+    for (usize c = 0u; c < cols; ++c) {
+        KEEL_TRY(fsk_demod(ArrayRef<c64>(src + c * rows, rows), order, freq_sep, nsamp, fs, mapping,
+                           MutArrayRef<i32>(dst + c * out_rows, out_rows), alloc));
+    }
+    return Error::ok();
+}
+
+Error msk_mod_2d_channels(MatRef<u8> bits, i32 nsamp, bool nondiff, ArrayRef<f64> init_phases,
+                          MutMatRef<c64> out, MutArrayRef<f64> phase_out, Allocator* alloc) {
+    if (nsamp <= 0) return ErrorCode::InvalidArgument;
+    const usize rows = bits.rows();
+    const usize cols = bits.cols();
+    const usize ns = as<usize>(nsamp);
+    const usize out_rows = rows * ns;
+    if (init_phases.size() != cols || out.rows() != out_rows || out.cols() != cols ||
+        (!phase_out.empty() && phase_out.size() < cols)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!validate_msk_init_phases(init_phases)) return ErrorCode::InvalidArgument;
+
+    const u8* src = bits.data();
+    c64* dst = out.data();
+    for (usize c = 0u; c < cols; ++c) {
+        const f64 ini = init_phases[c];
+        const ByteRef col_bits(src + c * rows, rows);
+        const MutArrayRef<c64> col_out(dst + c * out_rows, out_rows);
+        if (nondiff) {
+            for (usize i = 0u; i < rows; ++i) {
+                if (col_bits[i] > 1u) return ErrorCode::InvalidArgument;
+            }
+            const c64 rot(keel::cos(ini), keel::sin(ini));
+            const f64 inv_ns = 1.0 / as<f64>(ns);
+            for (usize j = 0u; j < out_rows; ++j) {
+                const usize s = j / ns;
+                const f64 t_over_t = as<f64>(j) * inv_ns;
+                const usize i_idx = ((s + 1u) / 2u) * 2u;
+                const usize q_idx = (s / 2u) * 2u + 1u;
+                const f64 ai = (i_idx < rows) ? (2.0 * as<f64>(col_bits[i_idx]) - 1.0) : 1.0;
+                const f64 aq = (q_idx < rows) ? (2.0 * as<f64>(col_bits[q_idx]) - 1.0) : 1.0;
+                const f64 ang = 0.5 * kPi * t_over_t;
+                const c64 base(-ai * keel::cos(ang), aq * keel::sin(ang));
+                col_out[j] = base * rot;
+            }
+            if (!phase_out.empty()) {
+                f64 ph = keel::fmod(ini, kTau);
+                if (ph < 0.0) ph += kTau;
+                phase_out[c] = ph;
+            }
+        } else {
+            KEEL_TRY(msk_mod_diff(col_bits, nsamp, ini, col_out, alloc));
+            if (!phase_out.empty()) {
+                f64 ph = ini;
+                for (usize i = 0u; i < rows; ++i) {
+                    ph += (col_bits[i] != 0u ? 1.0 : -1.0) * (0.5 * kPi);
+                }
+                ph = keel::fmod(ph, kTau);
+                if (ph < 0.0) ph += kTau;
+                phase_out[c] = ph;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error msk_demod_2d_channels(MatRef<c64> samples, i32 nsamp, bool nondiff, ArrayRef<f64> init_phases,
+                            MutMatRef<u8> out_bits, MutArrayRef<f64> phase_out,
+                            MutMatRef<c64> state_out) noexcept {
+    if (nsamp < 2) return ErrorCode::InvalidArgument;
+    const usize rows = samples.rows();
+    const usize cols = samples.cols();
+    const usize ns = as<usize>(nsamp);
+    if (rows == 0u || (rows % ns) != 0u) return ErrorCode::InvalidArgument;
+    const usize nsym = rows / ns;
+    if (init_phases.size() != cols || out_bits.rows() != nsym || out_bits.cols() != cols ||
+        (!phase_out.empty() && phase_out.size() < cols) ||
+        (!state_out.empty() && (state_out.rows() != ns || state_out.cols() != cols))) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!validate_msk_init_phases(init_phases)) return ErrorCode::InvalidArgument;
+
+    const c64* src = samples.data();
+    u8* dst = out_bits.data();
+    c64* st_dst = state_out.data();
+    const f64 inv_ns = 1.0 / as<f64>(ns);
+
+    for (usize c = 0u; c < cols; ++c) {
+        const f64 ini = init_phases[c];
+        const ArrayRef<c64> col_in(src + c * rows, rows);
+        const MutByteRef col_out(dst + c * nsym, nsym);
+        if (nondiff) {
+            const c64 inv_rot(keel::cos(-ini), keel::sin(-ini));
+            for (usize k = 0u; k < nsym; ++k) {
+                f64 corr = 0.0;
+                if ((k % 2u) == 0u) {
+                    const usize j0 = (k > 0u) ? ((k - 1u) * ns) : 0u;
+                    const usize j1 = keel::min(rows, (k + 1u) * ns);
+                    for (usize j = j0; j < j1; ++j) {
+                        const c64 y0 = col_in[j] * inv_rot;
+                        corr += y0.real() * (-keel::cos(0.5 * kPi * as<f64>(j) * inv_ns));
+                    }
+                } else {
+                    const usize j0 = (k - 1u) * ns;
+                    const usize j1 = keel::min(rows, (k + 1u) * ns);
+                    for (usize j = j0; j < j1; ++j) {
+                        const c64 y0 = col_in[j] * inv_rot;
+                        corr += y0.imag() * keel::sin(0.5 * kPi * as<f64>(j) * inv_ns);
+                    }
+                }
+                col_out[k] = (corr > 0.0) ? 1u : 0u;
+            }
+            if (!phase_out.empty()) {
+                f64 ph = keel::fmod(ini, kTau);
+                if (ph < 0.0) ph += kTau;
+                phase_out[c] = ph;
+            }
+        } else {
+            KEEL_TRY_ASSIGN(const f64 ph, msk_demod_diff(col_in, nsamp, ini, col_out));
+            if (!phase_out.empty()) phase_out[c] = ph;
+        }
+        if (!state_out.empty()) {
+            const usize off = rows - ns;
+            for (usize j = 0u; j < ns; ++j) {
+                st_dst[c * ns + j] = col_in[off + j];
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error apsk_contourwise_gray_mapping(ArrayRef<usize> ring_sizes, MutArrayRef<i32> out) noexcept {
+    const usize r_cnt = ring_sizes.size();
+    if (r_cnt < 2u) return ErrorCode::InvalidArgument;
+    usize n_tot = 0u;
+    for (usize r = 0u; r < r_cnt; ++r) {
+        const usize mr = ring_sizes[r];
+        if (mr < 4u || (mr % 4u) != 0u || mr > Limits<usize>::kMax - n_tot) {
+            return ErrorCode::InvalidArgument;
+        }
+        n_tot += mr;
+    }
+    if (!keel::is_power_of_two(n_tot) || out.size() < n_tot) return ErrorCode::InvalidArgument;
+
+    usize offset = 0u;
+    usize g = 0u;
+    for (usize r = 0u; r < r_cnt; ++r) {
+        const usize mr = ring_sizes[r];
+        const usize q_cnt = mr / 4u;
+        for (usize idx = 0u; idx < q_cnt; ++idx) {
+            const i32 base = as<i32>(to_gray(as<u32>(g)) * 4u);
+            ++g;
+            const usize ks[4] = {idx, mr / 2u - 1u - idx, mr - 1u - idx, mr / 2u + idx};
+            for (usize q = 0u; q < 4u; ++q) {
+                out[offset + ks[q]] = base + as<i32>(q);
+            }
+        }
+        offset += mr;
+    }
+    return Error::ok();
+}
+
+Error apsk_gray_mapping_strict(ArrayRef<usize> ring_sizes, MutArrayRef<i32> out) noexcept {
+    const usize r_cnt = ring_sizes.size();
+    if (r_cnt < 2u || !keel::is_power_of_two(r_cnt)) return ErrorCode::InvalidArgument;
+    const usize mr0 = ring_sizes[0];
+    if (mr0 < 2u || !keel::is_power_of_two(mr0)) return ErrorCode::InvalidArgument;
+    for (usize r = 1u; r < r_cnt; ++r) {
+        if (ring_sizes[r] != mr0) return ErrorCode::InvalidArgument;
+    }
+    return apsk_gray_mapping(ring_sizes, out);
+}
+
+Result<Array<c64>> apsk_constellation_mapped(ArrayRef<usize> ring_sizes, ArrayRef<f64> radii,
+                                             ArrayRef<f64> phase_offsets,
+                                             ArrayRef<i32> symbol_mapping, Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const Array<c64> raw,
+                    apsk_constellation(ring_sizes, radii, phase_offsets, scratch.allocator()));
+    const usize n_tot = raw.size();
+    Array<c64> out(n_tot, c64(0.0, 0.0), alloc);
+    if (symbol_mapping.empty()) {
+        for (usize i = 0u; i < n_tot; ++i) out[i] = raw[i];
+        return out;
+    }
+    if (symbol_mapping.size() != n_tot) return ErrorCode::InvalidArgument;
+    Array<u8> seen(n_tot, 0u, scratch.allocator());
+    for (usize i = 0u; i < n_tot; ++i) {
+        const i32 sym = symbol_mapping[i];
+        if (sym < 0 || as<usize>(sym) >= n_tot) return ErrorCode::InvalidArgument;
+        const usize su = as<usize>(sym);
+        if (seen[su] != 0u) return ErrorCode::InvalidArgument;
+        seen[su] = 1u;
+        out[su] = raw[i];
+    }
+    return out;
+}
+
+namespace {
+
+Error build_ofdm_subcarrier_map(usize nfft, ArrayRef<usize> null_idx0, ArrayRef<usize> pilot_idx0,
+                                MutArrayRef<i32> bin_kind, MutArrayRef<usize> data_bins,
+                                Allocator* alloc) {
+    // bin_kind: 0 = data, -1 = null, >= 1 = (pilot_slot + 1)
+    keel::unused(alloc);
+    for (usize k = 0u; k < nfft; ++k) bin_kind[k] = 0;
+    for (usize i = 0u; i < null_idx0.size(); ++i) {
+        const usize idx = null_idx0[i];
+        if (idx >= nfft || bin_kind[idx] != 0) return ErrorCode::InvalidArgument;
+        bin_kind[idx] = -1;
+    }
+    const usize dc_bin = nfft / 2u;
+    for (usize i = 0u; i < pilot_idx0.size(); ++i) {
+        const usize idx = pilot_idx0[i];
+        if (idx >= nfft || idx == dc_bin || bin_kind[idx] != 0) return ErrorCode::InvalidArgument;
+        bin_kind[idx] = as<i32>(i + 1u);
+    }
+    usize d_pos = 0u;
+    for (usize k = 0u; k < nfft; ++k) {
+        if (bin_kind[k] == 0) {
+            data_bins[d_pos++] = k;
+        }
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+Error ofdm_mod_ex(ArrayRef<c64> data_3d, usize n_data, usize n_sym, usize n_tx, usize nfft,
+                  ArrayRef<usize> cp_lens, ArrayRef<usize> null_idx0, ArrayRef<usize> pilot_idx0,
+                  ArrayRef<c64> pilots_3d, f64 os_factor, MutMatRef<c64> out_2d, Allocator* alloc) {
+    if (nfft < 2u || !keel::is_finite(os_factor) || os_factor < 1.0 || cp_lens.size() != n_sym) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n_pilots = pilot_idx0.size();
+    if (n_data + null_idx0.size() + n_pilots != nfft) return ErrorCode::InvalidArgument;
+    if (data_3d.size() != n_data * n_sym * n_tx) return ErrorCode::InvalidArgument;
+    if (n_pilots > 0u && pilots_3d.size() != n_pilots * n_sym * n_tx) return ErrorCode::InvalidArgument;
+
+    const usize nfft_os = as<usize>(keel::round(as<f64>(nfft) * os_factor));
+    if (nfft_os < nfft) return ErrorCode::InvalidArgument;
+    const usize pad_left = (nfft_os - nfft) / 2u;
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* sa = scratch.allocator();
+    Array<i32> bin_kind(nfft, 0, sa);
+    Array<usize> data_bins(n_data, 0u, sa);
+    KEEL_TRY(build_ofdm_subcarrier_map(nfft, null_idx0, pilot_idx0, bin_kind.as_mut_ref(),
+                                       data_bins.as_mut_ref(), sa));
+
+    Array<usize> cp_os(n_sym, 0u, sa);
+    usize total_samples = 0u;
+    for (usize s = 0u; s < n_sym; ++s) {
+        if (cp_lens[s] > nfft) return ErrorCode::InvalidArgument;
+        cp_os[s] = as<usize>(keel::round(as<f64>(cp_lens[s]) * os_factor));
+        if (cp_os[s] > nfft_os) return ErrorCode::InvalidArgument;
+        total_samples += nfft_os + cp_os[s];
+    }
+    if (out_2d.rows() != total_samples || out_2d.cols() != n_tx) return ErrorCode::InvalidArgument;
+    if (n_sym == 0u || n_tx == 0u) return Error::ok();
+
+    Array<c64> spec(nfft_os, c64(0.0, 0.0), sa);
+    Array<c64> buf(nfft_os, c64(0.0, 0.0), sa);
+    c64* out_ptr = out_2d.data();
+    const usize half_os = nfft_os / 2u;
+
+    for (usize tx = 0u; tx < n_tx; ++tx) {
+        usize dst_row = 0u;
+        for (usize s = 0u; s < n_sym; ++s) {
+            for (usize k = 0u; k < nfft_os; ++k) spec[k] = c64(0.0, 0.0);
+            for (usize d = 0u; d < n_data; ++d) {
+                const usize bin = data_bins[d];
+                spec[pad_left + bin] = data_3d[(tx * n_sym + s) * n_data + d];
+            }
+            for (usize p = 0u; p < n_pilots; ++p) {
+                const usize bin = pilot_idx0[p];
+                spec[pad_left + bin] = pilots_3d[(tx * n_sym + s) * n_pilots + p];
+            }
+            for (usize k = 0u; k < nfft_os; ++k) {
+                buf[k] = spec[(k + half_os) % nfft_os];
+            }
+            KEEL_TRY(keel::fft::ifft_1d_inplace(
+                buf.as_mut_ref(), keel::fft::FftNormalization::Backward, sa));
+            for (usize k = 0u; k < nfft_os; ++k) buf[k] *= os_factor;
+
+            const usize cp = cp_os[s];
+            c64* col_out = out_ptr + tx * total_samples;
+            for (usize k = 0u; k < cp; ++k) {
+                col_out[dst_row + k] = buf[nfft_os - cp + k];
+            }
+            for (usize k = 0u; k < nfft_os; ++k) {
+                col_out[dst_row + cp + k] = buf[k];
+            }
+            dst_row += cp + nfft_os;
+        }
+    }
+    return Error::ok();
+}
+
+Error ofdm_demod_ex(MatRef<c64> y_2d, usize nfft, ArrayRef<usize> cp_lens, usize sym_offset,
+                    ArrayRef<usize> null_idx0, ArrayRef<usize> pilot_idx0, f64 os_factor,
+                    MutArrayRef<c64> data_out_3d, MutArrayRef<c64> pilots_out_3d,
+                    Allocator* alloc) {
+    const usize n_sym = cp_lens.size();
+    const usize n_rx = y_2d.cols();
+    const usize n_pilots = pilot_idx0.size();
+    if (nfft < 2u || n_sym == 0u || !keel::is_finite(os_factor) || os_factor < 1.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (null_idx0.size() + n_pilots > nfft) return ErrorCode::InvalidArgument;
+    const usize n_data = nfft - null_idx0.size() - n_pilots;
+    if (data_out_3d.size() != n_data * n_sym * n_rx) return ErrorCode::InvalidArgument;
+    if (!pilots_out_3d.empty() && pilots_out_3d.size() != n_pilots * n_sym * n_rx) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize nfft_os = as<usize>(keel::round(as<f64>(nfft) * os_factor));
+    if (nfft_os < nfft) return ErrorCode::InvalidArgument;
+    const usize pad_left = (nfft_os - nfft) / 2u;
+    const bool use_default_off = (sym_offset == Limits<usize>::kMax);
+    const usize symoff_os_fixed =
+        use_default_off ? 0u : as<usize>(keel::round(as<f64>(sym_offset) * os_factor));
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* sa = scratch.allocator();
+    Array<i32> bin_kind(nfft, 0, sa);
+    Array<usize> data_bins(n_data, 0u, sa);
+    KEEL_TRY(build_ofdm_subcarrier_map(nfft, null_idx0, pilot_idx0, bin_kind.as_mut_ref(),
+                                       data_bins.as_mut_ref(), sa));
+
+    Array<usize> cp_os(n_sym, 0u, sa);
+    usize total_samples = 0u;
+    for (usize s = 0u; s < n_sym; ++s) {
+        if (cp_lens[s] > nfft || (!use_default_off && sym_offset > cp_lens[s])) {
+            return ErrorCode::InvalidArgument;
+        }
+        cp_os[s] = as<usize>(keel::round(as<f64>(cp_lens[s]) * os_factor));
+        if ((!use_default_off && symoff_os_fixed > cp_os[s]) || cp_os[s] > nfft_os) {
+            return ErrorCode::InvalidArgument;
+        }
+        total_samples += nfft_os + cp_os[s];
+    }
+    if (y_2d.rows() != total_samples) return ErrorCode::InvalidArgument;
+    if (n_rx == 0u) return Error::ok();
+
+    Array<c64> buf(nfft_os, c64(0.0, 0.0), sa);
+    Array<c64> spec(nfft_os, c64(0.0, 0.0), sa);
+    const c64* y_ptr = y_2d.data();
+    const usize half_os = nfft_os / 2u;
+    const f64 inv_os = 1.0 / os_factor;
+
+    for (usize rx = 0u; rx < n_rx; ++rx) {
+        const c64* col_in = y_ptr + rx * total_samples;
+        usize src_row = 0u;
+        for (usize s = 0u; s < n_sym; ++s) {
+            const usize cp = cp_os[s];
+            const usize symoff_os = use_default_off ? cp : symoff_os_fixed;
+            const usize shift = cp - symoff_os;
+            const usize win_start = src_row + symoff_os;
+            for (usize k = 0u; k < nfft_os; ++k) {
+                buf[k] = col_in[win_start + ((k + shift) % nfft_os)];
+            }
+            KEEL_TRY(keel::fft::fft_1d_inplace(
+                buf.as_mut_ref(), keel::fft::FftNormalization::Backward, sa));
+            for (usize k = 0u; k < nfft_os; ++k) {
+                spec[(k + half_os) % nfft_os] = buf[k] * inv_os;
+            }
+            for (usize d = 0u; d < n_data; ++d) {
+                data_out_3d[(rx * n_sym + s) * n_data + d] = spec[pad_left + data_bins[d]];
+            }
+            if (!pilots_out_3d.empty()) {
+                for (usize p = 0u; p < n_pilots; ++p) {
+                    pilots_out_3d[(rx * n_sym + s) * n_pilots + p] = spec[pad_left + pilot_idx0[p]];
+                }
+            }
+            src_row += cp + nfft_os;
+        }
+    }
+    return Error::ok();
+}
+
+Error coherent_demod_2d_lpf(MatRef<f64> y, f64 fc, f64 fs, f64 ini_phase, f64 dc_offset,
+                            ArrayRef<f64> b, ArrayRef<f64> a, MutMatRef<f64> out,
+                            Allocator* alloc) {
+    if (!keel::is_finite(fs) || !keel::is_finite(fc) || !keel::is_finite(ini_phase) ||
+        !keel::is_finite(dc_offset) || !(fs > 0.0) || !(fc > 0.0) || fs < 2.0 * fc ||
+        b.empty() || a.empty() || a[0] == 0.0 ||
+        out.rows() != y.rows() || out.cols() != y.cols()) {
+        return ErrorCode::InvalidArgument;
+    }
+    usize a_len = a.size();
+    while (a_len > 1u && a[a_len - 1u] == 0.0) {
+        --a_len;
+    }
+    const ArrayRef<f64> a_trim = a.slice(0u, a_len);
+
+    const usize rows = y.rows();
+    const usize cols = y.cols();
+    if (rows == 0u || cols == 0u) return Error::ok();
+
+    ArenaTemp scratch = get_scratch(alloc);
+    const f64 two_pi_fc = kTau * fc;
+    const f64 inv_fs = 1.0 / fs;
+    const f64* y_ptr = y.data();
+    f64* o_ptr = out.data();
+    Array<f64> yc_col(rows, 0.0, scratch.allocator());
+    Array<f64> z_col(rows, 0.0, scratch.allocator());
+    for (usize c = 0u; c < cols; ++c) {
+        const f64* col_in = y_ptr + c * rows;
+        f64* col_out = o_ptr + c * rows;
+        for (usize r = 0u; r < rows; ++r) {
+            yc_col[r] = col_in[r] * keel::cos(two_pi_fc * (as<f64>(r) * inv_fs) + ini_phase);
+        }
+        KEEL_TRY(stem::signal::filtfilt(b, a_trim, yc_col.as_ref(), z_col.as_mut_ref(),
+                                        scratch.allocator()));
+        for (usize r = 0u; r < rows; ++r) {
+            col_out[r] = 2.0 * z_col[r] - dc_offset;
+        }
+    }
+    return Error::ok();
+}
+
+Error convert_ofdm_indices_1to0(ArrayRef<f64> raw, usize nfft, MutArrayRef<usize> out) noexcept {
+    if (out.size() < raw.size()) return ErrorCode::InvalidArgument;
+    const f64 hi = as<f64>(nfft);
+    for (usize i = 0u; i < raw.size(); ++i) {
+        const f64 v = raw[i];
+        if (!keel::is_finite(v) || !keel::is_integer(v) || v < 1.0 || v > hi) {
+            return ErrorCode::InvalidArgument;
+        }
+        out[i] = as<usize>(v) - 1u;
+    }
+    return Error::ok();
+}
+
+Error parse_ofdm_cplens(ArrayRef<f64> raw, usize n_sym, usize nfft, MutArrayRef<usize> out) noexcept {
+    if (out.size() < n_sym || (raw.size() != 1u && raw.size() != n_sym)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 hi = as<f64>(nfft);
+    for (usize i = 0u; i < raw.size(); ++i) {
+        const f64 v = raw[i];
+        if (!keel::is_finite(v) || !keel::is_integer(v) || v < 0.0 || v > hi) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    if (raw.size() == 1u) {
+        const usize cp = as<usize>(raw[0]);
+        for (usize s = 0u; s < n_sym; ++s) out[s] = cp;
+    } else {
+        for (usize s = 0u; s < n_sym; ++s) out[s] = as<usize>(raw[s]);
+    }
+    return Error::ok();
+}
+
+usize ofdm_total_samples(ArrayRef<usize> cp_lens, usize nfft, f64 os_factor) noexcept {
+    const usize nfft_os = as<usize>(keel::round(as<f64>(nfft) * os_factor));
+    usize total = 0u;
+    for (usize s = 0u; s < cp_lens.size(); ++s) {
+        const usize cp_os = as<usize>(keel::round(as<f64>(cp_lens[s]) * os_factor));
+        total += nfft_os + cp_os;
+    }
+    return total;
 }
 
 } // namespace stem::comm

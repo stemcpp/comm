@@ -62,8 +62,9 @@ struct HuffTreeNode {
 };
 
 struct DecodeTrieNode {
-    i32 left = -1;
-    i32 right = -1;
+    i32 first_child = -1;
+    i32 next_sibling = -1;
+    u8 digit = 0u;
     i32 sym = -1;
 };
 
@@ -301,20 +302,15 @@ Result<DpcmOptResult> dpcm_opt_impl(ArrayRef<f64> training, i32 order, ArrayRef<
 // ============================================================================
 
 Result<HuffmanDict> huffman_dict(ArrayRef<f64> probs, Allocator* alloc) {
-    const usize k = probs.size();
-    if (k == 0) return ErrorCode::InvalidArgument;
+    return huffman_dict_ex(probs, 2u, false, alloc);
+}
 
-    f64 sum = 0.0;
-    for (usize i = 0; i < k; ++i) {
-        if (!(probs[i] >= 0.0 && probs[i] <= 1.0)) return ErrorCode::InvalidArgument;
-        sum += probs[i];
-    }
-    if (keel::abs(sum - 1.0) > keel::sqrt(Limits<f64>::kEpsilon)) {
-        return ErrorCode::InvalidArgument;
-    }
+Result<HuffmanDict> huffman_dict_ex(ArrayRef<f64> probs, usize n_ary, bool min_var, Allocator* alloc) {
+    const usize k = probs.size();
+    if (k == 0u || n_ary < 2u) return ErrorCode::InvalidArgument;
+    KEEL_TRY(huffman_validate_probs(probs));
 
     HuffmanDict out{Array<u32>(k + 1u, 0u, alloc), Array<u8>(alloc), 0.0};
-
     if (k == 1u) {
         out.offsets[0] = 0u;
         out.offsets[1] = 1u;
@@ -324,41 +320,84 @@ Result<HuffmanDict> huffman_dict(ArrayRef<f64> probs, Allocator* alloc) {
     }
 
     ArenaTemp scratch = get_scratch(alloc);
-    Array<HuffTreeNode> tree(2u * k - 1u, HuffTreeNode{}, scratch.allocator());
-    Array<HuffHeapNode> heap(scratch.allocator());
-    heap.reserve(k);
+    Allocator* sa = scratch.allocator();
+    Array<usize> order(k, 0u, sa);
+    keel::iota(order, usize{0});
+    keel::sort(order, [&](usize a, usize b) {
+        if (probs[a] != probs[b]) return probs[a] < probs[b];
+        return a < b;
+    });
 
-    i32 order_seed = 0;
-    for (usize i = 0; i < k; ++i) {
-        heap_push(heap, {probs[i], as<i32>(i), order_seed++});
+    struct NodeItem {
+        f64 prob = 0.0;
+        usize head = Limits<usize>::kMax;
+        usize tail = Limits<usize>::kMax;
+    };
+    Array<usize> next_sym(k, Limits<usize>::kMax, sa);
+    Array<Array<u8>> sym_codes(sa);
+    sym_codes.reserve(k);
+    for (usize i = 0u; i < k; ++i) sym_codes.push_back(Array<u8>(sa));
+
+    Array<NodeItem> nodes(sa);
+    if (n_ary > 2u) {
+        const usize rem = (k - 1u) % (n_ary - 1u);
+        if (rem != 0u) {
+            const usize dummies = (n_ary - 1u) - rem;
+            for (usize d = 0u; d < dummies; ++d) {
+                nodes.push_back(NodeItem{0.0, Limits<usize>::kMax, Limits<usize>::kMax});
+            }
+        }
+    }
+    for (usize i = 0u; i < k; ++i) {
+        const usize s = order[i];
+        nodes.push_back(NodeItem{probs[s], s, s});
     }
 
-    i32 next_id = as<i32>(k);
-    while (heap.size() > 1u) {
-        const HuffHeapNode a = heap_pop(heap);
-        const HuffHeapNode b = heap_pop(heap);
-        tree[as<usize>(a.id)].parent = next_id;
-        tree[as<usize>(a.id)].bit = 0u;
-        tree[as<usize>(b.id)].parent = next_id;
-        tree[as<usize>(b.id)].bit = 1u;
-        heap_push(heap, {a.prob + b.prob, next_id, order_seed++});
-        ++next_id;
+    while (nodes.size() > 1u) {
+        const usize take = keel::min(n_ary, nodes.size());
+        f64 sum_p = 0.0;
+        usize merged_head = Limits<usize>::kMax;
+        usize merged_tail = Limits<usize>::kMax;
+        for (usize g = 0u; g < take; ++g) {
+            sum_p += nodes[g].prob;
+            const u8 digit = as<u8>(take - 1u - g);
+            usize cur = nodes[g].head;
+            while (cur != Limits<usize>::kMax) {
+                sym_codes[cur].push_back(digit);
+                cur = next_sym[cur];
+            }
+            if (nodes[g].head != Limits<usize>::kMax) {
+                if (merged_head == Limits<usize>::kMax) {
+                    merged_head = nodes[g].head;
+                } else {
+                    next_sym[merged_tail] = nodes[g].head;
+                }
+                merged_tail = nodes[g].tail;
+            }
+        }
+        const usize rem_cnt = nodes.size() - take;
+        for (usize j = 0u; j < rem_cnt; ++j) nodes[j] = nodes[j + take];
+        nodes.resize(rem_cnt);
+
+        usize pos = 0u;
+        while (pos < nodes.size()) {
+            const bool stop = min_var ? (nodes[pos].prob > sum_p + 1e-15)
+                                      : (nodes[pos].prob >= sum_p - 1e-15);
+            if (stop) break;
+            ++pos;
+        }
+        nodes.push_back(NodeItem{});
+        for (usize j = nodes.size() - 1u; j > pos; --j) nodes[j] = nodes[j - 1u];
+        nodes[pos] = NodeItem{sum_p, merged_head, merged_tail};
     }
 
-    Array<u8> rev_bits(scratch.allocator());
     f64 avglen = 0.0;
-    for (usize i = 0; i < k; ++i) {
-        rev_bits.clear();
-        i32 cur = as<i32>(i);
-        while (tree[as<usize>(cur)].parent != -1) {
-            rev_bits.push_back(tree[as<usize>(cur)].bit);
-            cur = tree[as<usize>(cur)].parent;
-        }
+    for (usize i = 0u; i < k; ++i) {
         out.offsets[i] = as<u32>(out.bits.size());
-        for (usize j = rev_bits.size(); j-- > 0;) {
-            out.bits.push_back(rev_bits[j]);
+        for (usize j = sym_codes[i].size(); j-- > 0u;) {
+            out.bits.push_back(sym_codes[i][j]);
         }
-        avglen += probs[i] * as<f64>(rev_bits.size());
+        avglen += probs[i] * as<f64>(sym_codes[i].size());
     }
     out.offsets[k] = as<u32>(out.bits.size());
     out.avg_len = avglen;
@@ -392,7 +431,7 @@ Result<Array<u8>> huffman_encode(ArrayRef<usize> sym_indices, ArrayRef<u32> offs
     for (usize i = 0; i < sym_indices.size(); ++i) {
         const usize s = sym_indices[i];
         for (u32 pos = offsets[s]; pos < offsets[s + 1u]; ++pos) {
-            out_bits.push_back(dict_bits[as<usize>(pos)] & 1u);
+            out_bits.push_back(dict_bits[as<usize>(pos)]);
         }
     }
     return out_bits;
@@ -412,23 +451,30 @@ Result<Array<usize>> huffman_decode(ByteRef bits, ArrayRef<u32> offsets, ByteRef
     Array<DecodeTrieNode> nodes(scratch.allocator());
     nodes.push_back(DecodeTrieNode{});
 
+    auto find_child = [&](i32 cur, u8 d) noexcept -> i32 {
+        i32 ch = nodes[as<usize>(cur)].first_child;
+        while (ch >= 0) {
+            if (nodes[as<usize>(ch)].digit == d) return ch;
+            ch = nodes[as<usize>(ch)].next_sibling;
+        }
+        return -1;
+    };
+
     for (usize s = 0; s < k; ++s) {
         if (offsets[s + 1u] <= offsets[s] || offsets[s + 1u] > dict_bits.size()) {
             return ErrorCode::InvalidArgument;
         }
         i32 cur = 0;
         for (u32 pos = offsets[s]; pos < offsets[s + 1u]; ++pos) {
-            const u8 bit = dict_bits[as<usize>(pos)];
-            if (bit != 0u && bit != 1u) return ErrorCode::InvalidArgument;
-            i32 child = (bit == 0u) ? nodes[as<usize>(cur)].left : nodes[as<usize>(cur)].right;
+            const u8 digit = dict_bits[as<usize>(pos)];
+            i32 child = find_child(cur, digit);
             if (child < 0) {
-                nodes.push_back(DecodeTrieNode{});
+                DecodeTrieNode nn;
+                nn.digit = digit;
+                nn.next_sibling = nodes[as<usize>(cur)].first_child;
+                nodes.push_back(nn);
                 child = as<i32>(nodes.size() - 1u);
-                if (bit == 0u) {
-                    nodes[as<usize>(cur)].left = child;
-                } else {
-                    nodes[as<usize>(cur)].right = child;
-                }
+                nodes[as<usize>(cur)].first_child = child;
             }
             cur = child;
         }
@@ -439,8 +485,7 @@ Result<Array<usize>> huffman_decode(ByteRef bits, ArrayRef<u32> offsets, ByteRef
     i32 cur = 0;
     for (usize i = 0; i < bits.size(); ++i) {
         const u8 b = bits[i];
-        if (b != 0u && b != 1u) return ErrorCode::InvalidArgument;
-        const i32 next = (b == 0u) ? nodes[as<usize>(cur)].left : nodes[as<usize>(cur)].right;
+        const i32 next = find_child(cur, b);
         if (next < 0) return ErrorCode::InvalidData;
         cur = next;
         if (nodes[as<usize>(cur)].sym >= 0) {
@@ -905,6 +950,26 @@ Error fill_randerr_from_uniforms(ArrayRef<i32> counts, ArrayRef<f64> cdf, ArrayR
         }
     }
     return Error::ok();
+}
+
+Error copy_huffman_digits(ArrayRef<f64> in, MutArrayRef<u8> out) noexcept {
+    if (out.size() < in.size()) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < in.size(); ++i) {
+        const f64 v = in[i];
+        if (!keel::is_finite(v) || !keel::is_integer(v) || v < 0.0 || v > 255.0) {
+            return ErrorCode::InvalidArgument;
+        }
+        out[i] = as<u8>(v);
+    }
+    return Error::ok();
+}
+
+bool is_strictly_increasing(ArrayRef<f64> v) noexcept {
+    for (usize i = 0u; i < v.size(); ++i) {
+        if (!keel::is_finite(v[i])) return false;
+        if (i > 0u && !(v[i] > v[i - 1u])) return false;
+    }
+    return true;
 }
 
 } // namespace stem::comm
