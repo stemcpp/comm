@@ -548,7 +548,7 @@ Error constellation_llr(ArrayRef<c64> samples, ArrayRef<c64> constellation, f64 
     if (m < 2u || !keel::is_power_of_two(m) || !keel::is_finite(noise_var) || !(noise_var > 0.0)) {
         return ErrorCode::InvalidArgument;
     }
-    const usize k = as<usize>(keel::countr_zero(m));
+    const usize k = as<usize>(keel::countr_zero(as<u64>(m)));
     const usize n = samples.size();
     if (out_llr.size() < n * k) return ErrorCode::InvalidArgument;
     const f64 inv_n0 = -1.0 / noise_var;
