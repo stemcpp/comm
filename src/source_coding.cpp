@@ -21,41 +21,6 @@ struct HuffHeapNode {
     i32 order;
 };
 
-inline bool huff_less(const HuffHeapNode& a, const HuffHeapNode& b) noexcept {
-    if (a.prob != b.prob) return a.prob < b.prob;
-    return a.order < b.order;
-}
-
-void heap_push(Array<HuffHeapNode>& heap, HuffHeapNode node) {
-    heap.push_back(node);
-    usize idx = heap.size() - 1u;
-    while (idx > 0u) {
-        const usize parent = (idx - 1u) / 2u;
-        if (!huff_less(heap[idx], heap[parent])) break;
-        keel::swap(heap[idx], heap[parent]);
-        idx = parent;
-    }
-}
-
-HuffHeapNode heap_pop(Array<HuffHeapNode>& heap) noexcept {
-    const HuffHeapNode top = heap[0];
-    heap[0] = heap[heap.size() - 1u];
-    heap.pop_back();
-    const usize n = heap.size();
-    usize idx = 0u;
-    while (true) {
-        const usize left = 2u * idx + 1u;
-        const usize right = left + 1u;
-        usize smallest = idx;
-        if (left < n && huff_less(heap[left], heap[smallest])) smallest = left;
-        if (right < n && huff_less(heap[right], heap[smallest])) smallest = right;
-        if (smallest == idx) break;
-        keel::swap(heap[idx], heap[smallest]);
-        idx = smallest;
-    }
-    return top;
-}
-
 struct HuffTreeNode {
     i32 parent = -1;
     u8 bit = 0u;
